@@ -120,7 +120,7 @@ pub fn dist_with_reference_tiling(
         screen::check_markers_quickly(&query_sketches[j], &ref_sketches[i], screen_val, command_params.rescue_small)
     };
     let indexed_candidates = |j: usize| {
-        screen::screen_refs(screen_val, &kmer_to_sketch, &query_sketches[j], &sketch_params,
+        screen::screen_refs_for_block(screen_val, &kmer_to_sketch, &query_sketches[j], &sketch_params,
                             &ref_sketches, command_params.rescue_small)
     };
     let compare_query = |&j: &usize| {

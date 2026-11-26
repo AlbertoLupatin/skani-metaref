@@ -74,7 +74,7 @@ pub fn triangle(command_params: CommandParams, mut sketch_params: SketchParams) 
         .into_par_iter()
         .for_each(|i| {
             let ref_sketch_i = &ref_sketches[i];
-            let screened_refs = screen::screen_refs(
+            let screened_refs = screen::screen_refs_for_block(
                 screen_val,
                 &kmer_to_sketch,
                 ref_sketch_i,

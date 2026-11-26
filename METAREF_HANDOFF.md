@@ -119,9 +119,10 @@ numactl --physcpubind=0-22 --localalloc \
   taskset -c 23 pigz -1 -p 1 > block.tsv.gz
 ```
 
-For smaller blocks, compare three independent lanes per socket with seven skani cores and one
-compression core each. Check free memory per node before filling all lanes with large blocks.
-Measure aggregate pairs per wall second at the same total CPU allocation.
+At the same 96-core budget, compare one 23-thread, two 11-thread, or three 7-thread skani
+jobs per socket, each with its own compression core. Run the same queue of blocks under
+each split. Check free memory per node before filling all lanes with large blocks.
+Measure aggregate pairs per wall second for the queue and wall time for the largest block.
 
 To compare the two scheduling paths with the same release binary on a real block:
 
@@ -160,6 +161,32 @@ numactl --physcpubind=0-23 --localalloc env PIGZ_THREADS=1 PIGZ_LEVEL=1 \
   scripts/bench_metaref_dist.sh "$PWD/target/avx2/release/skani" \
   "$PWD/target/avx512/release/skani" "$query_list" "$ref_list" 23 256
 ```
+
+## Exact screening and chaining shortcuts
+
+In indexed `dist` and `triangle` blocks where two shared markers suffice, the screen uses direct
+marker membership checks once only a small number of references still need a decision. It
+preserves the original first-hit order for tied results. Blocks with higher thresholds use
+the general marker count.
+
+In a screening-only benchmark with 4,096 references and 1,536 query markers, one unmatched
+reference made the old screen take 3.749 ms per query. Direct checks took 0.089 ms. With all
+references matching, times were 0.095 and 0.099 ms respectively. These are medians of 31
+single-core runs on synthetic marker sets. A separate 64 × 80 end-to-end test with one
+unmatched reference showed about a 1% improvement at one core and similar timings at two.
+
+Chaining can also skip a predecessor search when the immediately preceding anchor's gap
+penalty is at most its score lead over every earlier anchor. An older anchor can gain at
+most the anchor reward, so it cannot score higher. A tie goes to the most recent anchor,
+as in the full search. The shortcut applies to scalar, AVX2 and AVX-512 integer chaining.
+
+Against the screening-only build, this used 2–5% less pipeline CPU time on the fragmented
+and indel-heavy synthetic blocks at one and two cores. Pipeline CPU time on the collinear
+block was within 1.4% in either direction. Each result is the median of four alternating runs.
+
+Both the default and AVX-512 builds passed all 25 tests. Each matched 29,622 unrounded
+results against the prior implementation, including confidence intervals and tied output
+selected with `-n`.
 
 ## Next steps
 

@@ -1156,19 +1156,34 @@ struct DpScratch {
     ns: Vec<i32>,
 }
 
-/// A zero-gap link from a highest-scoring predecessor attains the upper
-/// bound on any extension. The immediately preceding anchor also wins ties.
+/// Check the distance, strand, phase, and gap of an adjacent link.
+/// When the gap fits the latest score's lead over every earlier score,
+/// no older predecessor can beat this link even with a zero gap.
 #[inline]
-fn adjacent_zero_gap(prev: &Anchor, curr: &Anchor, max_distance: u32) -> bool {
+fn adjacent_gap(
+    prev: &Anchor,
+    curr: &Anchor,
+    max_distance: u32,
+    ref_limit: i32,
+    gap_limit: i32,
+) -> Option<i32> {
     let dq = curr.query_pos - prev.query_pos;
+    if dq == 0 || dq > max_distance
+        || curr.ref_contig != prev.ref_contig || curr.reverse_match != prev.reverse_match
+        || curr.ref_phase != prev.ref_phase || curr.query_phase != prev.query_phase
+    {
+        return None;
+    }
     let dr = if curr.reverse_match {
         prev.ref_pos as i32 - curr.ref_pos as i32
     } else {
         curr.ref_pos as i32 - prev.ref_pos as i32
     };
-    dq != 0 && dq <= max_distance && dr == dq as i32
-        && curr.ref_contig == prev.ref_contig && curr.reverse_match == prev.reverse_match
-        && curr.ref_phase == prev.ref_phase && curr.query_phase == prev.query_phase
+    if dr <= 0 || dr > ref_limit {
+        return None;
+    }
+    let gap = (dr - dq as i32).abs();
+    (gap <= gap_limit).then_some(gap)
 }
 
 /// The per-anchor loop of chain_dp_int for a whole chunk, compiled with AVX2 so the 8-wide
@@ -1195,19 +1210,22 @@ unsafe fn dp_chunk_avx2(anchor_chunk: &[Anchor], s: &mut DpScratch, past_chain_l
     let rc_ptr = s.rc.as_ptr();
     let tag_ptr = s.tag.as_ptr();
     let mut nsv: [__m256i; 4] = [v_min; 4];
-    let mut peak_score = 0;
+    let mut earlier_peak = 0;
     let mut last_score = 0;
     for i in 0..n {
-        if i > 0 && band > 0 && a_int > 0 && last_score == peak_score
-            && adjacent_zero_gap(&anchor_chunk[i - 1], &anchor_chunk[i], max_distance)
-        {
-            last_score += a_int;
-            peak_score = last_score;
-            s.sc[i] = last_score;
-            score_vec[i] = last_score as f64;
-            pointer_vec[i] = i - 1;
-            continue;
+        if i > 0 && band > 0 && a_int > 0 && last_score >= earlier_peak {
+            let gap_limit = g_int.min(last_score - earlier_peak);
+            if let Some(gap) = adjacent_gap(&anchor_chunk[i - 1], &anchor_chunk[i], max_distance,
+                                            lin_int, gap_limit) {
+                earlier_peak = last_score;
+                last_score += a_int - gap;
+                s.sc[i] = last_score;
+                score_vec[i] = last_score as f64;
+                pointer_vec[i] = i - 1;
+                continue;
+            }
         }
+        earlier_peak = earlier_peak.max(last_score);
         let lo = i.saturating_sub(band);
         let w = i - lo;
         let v_cq = _mm256_set1_epi32(*q_ptr.add(i));
@@ -1265,7 +1283,6 @@ unsafe fn dp_chunk_avx2(anchor_chunk: &[Anchor], s: &mut DpScratch, past_chain_l
         *s.sc.as_mut_ptr().add(i) = best;
         score_vec[i] = best as f64;
         last_score = best;
-        peak_score = peak_score.max(best);
         pointer_vec[i] = best_prev_index;
     }
 }
@@ -1291,23 +1308,27 @@ unsafe fn dp_chunk_avx512(
 
     let max_distance = past_chain_length.min(ref_limit as u32);
     let query_limit = _mm512_set1_epi32(max_distance as i32);
-    let ref_limit = _mm512_set1_epi32(ref_limit);
-    let gap_limit = _mm512_set1_epi32(gap_limit);
+    let ref_limit_vec = _mm512_set1_epi32(ref_limit);
+    let gap_limit_vec = _mm512_set1_epi32(gap_limit);
     let reward_vec = _mm512_set1_epi32(reward);
     let minimum = _mm512_set1_epi32(i32::MIN);
     let zero = _mm512_setzero_si512();
     let ranks = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
-    let mut peak_score = 0;
+    let mut earlier_peak = 0;
     let mut last_score = 0;
 
     for i in 0..anchors.len() {
         let mut predecessor = i;
         let score;
-        if i > 0 && reward > 0 && last_score == peak_score
-            && adjacent_zero_gap(&anchors[i - 1], &anchors[i], max_distance)
-        {
+        let gap = if i > 0 && last_score >= earlier_peak {
+            adjacent_gap(&anchors[i - 1], &anchors[i], max_distance, ref_limit,
+                         gap_limit.min(last_score - earlier_peak))
+        } else {
+            None
+        };
+        if let Some(gap) = gap {
             predecessor = i - 1;
-            score = last_score + reward;
+            score = last_score + reward - gap;
         } else {
             let start = i.saturating_sub(band);
             let width = i - start;
@@ -1335,8 +1356,8 @@ unsafe fn dp_chunk_avx512(
                     & _mm512_cmpgt_epi32_mask(dq, zero)
                     & _mm512_cmpgt_epi32_mask(dr, zero)
                     & _mm512_cmple_epi32_mask(dq, query_limit)
-                    & _mm512_cmple_epi32_mask(dr, ref_limit)
-                    & _mm512_cmple_epi32_mask(gap, gap_limit);
+                    & _mm512_cmple_epi32_mask(dr, ref_limit_vec)
+                    & _mm512_cmple_epi32_mask(gap, gap_limit_vec);
                 let candidate = _mm512_add_epi32(_mm512_sub_epi32(reward_vec, gap), previous);
                 let rank = _mm512_add_epi32(ranks, _mm512_set1_epi32((block * 16) as i32));
                 let packed = _mm512_or_si512(_mm512_slli_epi32(candidate, 5), rank);
@@ -1352,8 +1373,8 @@ unsafe fn dp_chunk_avx512(
         scratch.sc[i] = score;
         scores[i] = f64::from(score);
         pointers[i] = predecessor;
+        earlier_peak = earlier_peak.max(last_score);
         last_score = score;
-        peak_score = peak_score.max(score);
     }
 }
 
@@ -1456,19 +1477,22 @@ fn chain_dp_int(
     s.ns.resize(n.min(band), i32::MIN);
     let mut lo_q = 0usize;
     let max_distance = past_chain_length.min(lin_int as u32);
-    let mut peak_score = 0;
+    let mut earlier_peak = 0;
     let mut last_score = 0;
     for i in 0..n {
-        if i > 0 && band > 0 && a_int > 0 && last_score == peak_score
-            && adjacent_zero_gap(&anchor_chunk[i - 1], &anchor_chunk[i], max_distance)
-        {
-            last_score += a_int;
-            peak_score = last_score;
-            s.sc[i] = last_score;
-            score_vec[i] = last_score as f64;
-            pointer_vec[i] = i - 1;
-            continue;
+        if i > 0 && band > 0 && a_int > 0 && last_score >= earlier_peak {
+            let gap_limit = g_int.min(last_score - earlier_peak);
+            if let Some(gap) = adjacent_gap(&anchor_chunk[i - 1], &anchor_chunk[i], max_distance,
+                                            lin_int, gap_limit) {
+                earlier_peak = last_score;
+                last_score += a_int - gap;
+                s.sc[i] = last_score;
+                score_vec[i] = last_score as f64;
+                pointer_vec[i] = i - 1;
+                continue;
+            }
         }
+        earlier_peak = earlier_peak.max(last_score);
         let cq = anchor_chunk[i].query_pos;
         while lo_q < i && cq - anchor_chunk[lo_q].query_pos > max_distance {
             lo_q += 1;
@@ -1504,7 +1528,6 @@ fn chain_dp_int(
         s.sc[i] = best;
         score_vec[i] = best as f64;
         last_score = best;
-        peak_score = peak_score.max(best);
         pointer_vec[i] = best_prev_index;
     }
     true
@@ -1752,6 +1775,25 @@ mod chain_tests {
                              &mut DpScratch::default()));
         assert_eq!(pointers[20], 19);
         assert_eq!(scores[20], 19.0);
+    }
+
+    #[test]
+    fn gapped_adjacent_extension_keeps_the_newest_tied_predecessor() {
+        let anchors: Vec<_> = [0, 100, 210, 300].into_iter().enumerate()
+            .map(|(i, r)| Anchor::new(&(r, 0), &((i as u32) * 100, 0), 0, 0, false))
+            .collect();
+        let params = MapParams {
+            index_chain_band: 20,
+            anchor_score: 20.0,
+            max_gap_length: 300.0,
+            ..Default::default()
+        };
+        let mut pointers = [0; 4];
+        let mut scores = [0.0; 4];
+        assert!(chain_dp_int(&anchors, &params, 2500, &mut pointers, &mut scores,
+                             &mut DpScratch::default()));
+        assert_eq!(pointers, [0, 0, 1, 2]);
+        assert_eq!(scores, [0.0, 20.0, 30.0, 40.0]);
     }
 
     #[test]

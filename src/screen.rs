@@ -153,6 +153,33 @@ pub fn screen_refs(
     ref_sketches: &Vec<Sketch>,
     rescue_small: bool,
 ) -> FxHashSet<usize> {
+    screen_refs_impl(identity, kmer_to_sketch, query_sketch, sketch_params, ref_sketches,
+                     rescue_small, false)
+}
+
+// Callers build the index from these exact references. That makes a direct
+// marker lookup equivalent to scanning a posting list for a reference ID.
+pub(crate) fn screen_refs_for_block(
+    identity: f64,
+    kmer_to_sketch: &KmerToSketch,
+    query_sketch: &Sketch,
+    sketch_params: &SketchParams,
+    ref_sketches: &[Sketch],
+    rescue_small: bool,
+) -> FxHashSet<usize> {
+    screen_refs_impl(identity, kmer_to_sketch, query_sketch, sketch_params, ref_sketches,
+                     rescue_small, true)
+}
+
+fn screen_refs_impl(
+    identity: f64,
+    kmer_to_sketch: &KmerToSketch,
+    query_sketch: &Sketch,
+    sketch_params: &SketchParams,
+    ref_sketches: &[Sketch],
+    rescue_small: bool,
+    direct_tail: bool,
+) -> FxHashSet<usize> {
     let mut count_hash_map = FxHashMap::default();
     //Don't screen when the input sketch is too small.
     if query_sketch.marker_seeds.len() < 20 && rescue_small{
@@ -168,7 +195,9 @@ pub fn screen_refs(
         let mut counts = vec![0u8; ref_sketches.len()];
         let mut seen = FxHashMap::default();
         let mut passed = 0;
-        for marker in &query_sketch.marker_seeds {
+        let mut markers = query_sketch.marker_seeds.iter();
+        let tail_limit = (ref_sketches.len() / 64).max(1);
+        while let Some(marker) = markers.next() {
             if let Some(ids) = kmer_to_sketch.get(marker) {
                 for id in ids {
                     let count = &mut counts[*id as usize];
@@ -183,7 +212,12 @@ pub fn screen_refs(
                         _ => {}
                     }
                 }
-                if passed == counts.len() { break; }
+                let unresolved = counts.len() - passed;
+                if unresolved == 0 { break; }
+                if direct_tail && unresolved <= tail_limit {
+                    finish_marker_screen(markers, ref_sketches, &mut counts, &mut seen);
+                    break;
+                }
             }
         }
         return seen.keys().filter(|&&id| counts[id as usize] == 2).map(|&id| id as usize).collect();
@@ -209,6 +243,34 @@ pub fn screen_refs(
         .collect();
     ret
 }
+
+fn finish_marker_screen<'a>(
+    markers: impl Iterator<Item = &'a MarkerBits> + Clone,
+    ref_sketches: &[Sketch],
+    counts: &mut [u8],
+    seen: &mut FxHashMap<u32, ()>,
+) {
+    let mut first_hits = Vec::new();
+    for (id, (sketch, count)) in ref_sketches.iter().zip(counts).enumerate() {
+        if *count == 2 { continue; }
+        for (rank, marker) in markers.clone().enumerate() {
+            if sketch.marker_seeds.contains(marker) {
+                if *count == 0 {
+                    first_hits.push((rank, id as u32));
+                }
+                *count += 1;
+                if *count == 2 { break; }
+            }
+        }
+    }
+    // Posting lists visit markers in query order and reference IDs in order
+    // within a marker. Preserve that first-hit order for tied ANI results.
+    first_hits.sort_unstable();
+    for (_, id) in first_hits {
+        seen.insert(id, ());
+    }
+}
+
 pub fn kmer_to_sketch_from_refs(ref_sketches: &Vec<Sketch>) -> KmerToSketch {
 //    let max_size: usize = ref_sketches.iter().map(|x| x.marker_seeds.len()).sum::<usize>();
     let mut ret = KmerToSketch::default();
@@ -229,4 +291,34 @@ pub fn kmer_to_sketch_from_refs(ref_sketches: &Vec<Sketch>) -> KmerToSketch {
 //    let l = kmer_stats.len();
 //    debug!("{} - 10, {} - 50, {} - MAX", kmer_stats[l*1/10], kmer_stats[l/2], kmer_stats[l-1]);
     ret
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_marker_tail_preserves_passes_and_first_hit_order() {
+        let query = Sketch {
+            marker_seeds: (0..128).collect(),
+            ..Sketch::default()
+        };
+        let markers: Vec<_> = query.marker_seeds.iter().copied().collect();
+        let mut refs = vec![query.clone(); 320];
+        refs[0].marker_seeds.clear();
+        refs[1].marker_seeds = [markers[0], markers[80]].into_iter().collect();
+        refs[2].marker_seeds = [markers[1]].into_iter().collect();
+        refs[3].marker_seeds = [markers[99], markers[100]].into_iter().collect();
+        refs[4].marker_seeds = [markers[7], markers[115]].into_iter().collect();
+
+        let index = kmer_to_sketch_from_refs(&refs);
+        let params = SketchParams::default();
+        let expected = screen_refs(0.0001, &index, &query, &params, &refs, false);
+        let actual = screen_refs_for_block(0.0001, &index, &query, &params, &refs, false);
+
+        assert_eq!(actual.len(), 318);
+        assert!(!actual.contains(&0));
+        assert!(!actual.contains(&2));
+        assert!(actual.iter().eq(expected.iter()));
+    }
 }
