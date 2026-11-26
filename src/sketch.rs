@@ -1,16 +1,29 @@
 use crate::file_io;
 use crate::params::*;
+use crate::sketch_format;
 use crate::types::*;
 use log::*;
 use rayon::prelude::*;
 use std::fs::File;
-use std::io::BufWriter;
+use std::io::{BufWriter, Write};
 
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Instant;
 
 pub fn sketch(command_params: CommandParams, sketch_params: SketchParams) {
+    sketch_with_flat_output(command_params, sketch_params, false);
+}
+
+pub fn sketch_with_flat_output(
+    command_params: CommandParams,
+    sketch_params: SketchParams,
+    flat: bool,
+) {
+    if flat && sketch_params.use_aa {
+        error!("Flat sketch output is available for nucleotide sketches only.");
+        std::process::exit(1);
+    }
     let now = Instant::now();
     info!("Sketching files...");
     let p = command_params.out_file_name.to_string();
@@ -68,7 +81,13 @@ pub fn sketch(command_params: CommandParams, sketch_params: SketchParams) {
             trace!("{} compress factor", sketch.total_sequence_length / sketch.kmer_seeds_k.as_ref().unwrap().len());
             trace!("{} marker compress factor", sketch.total_sequence_length / sketch.marker_seeds.len());
 
-            bincode::serialize_into(&mut file_bin, &(&sketch_params, sketch)).unwrap();
+            if flat {
+                sketch_format::write_flat(&mut file_bin, &sketch_params, sketch, command_params.individual_contig_r)
+                    .unwrap();
+                file_bin.flush().unwrap();
+            } else {
+                bincode::serialize_into(&mut file_bin, &(&sketch_params, sketch)).unwrap();
+            }
 
             let mut locked = marker_sketches.lock().unwrap();
             locked.push(marker_sketch.clone());

@@ -1,4 +1,5 @@
 mod indexed_seeds;
+mod sketch_format;
 pub mod types;
 pub mod params;
 pub mod chain;

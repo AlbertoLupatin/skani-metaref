@@ -13,15 +13,16 @@ use std::time::Instant;
 
 pub fn triangle(command_params: CommandParams, mut sketch_params: SketchParams) {
     let ref_sketches;
+    let mut flat = Vec::new();
     let now = Instant::now();
     if command_params.refs_are_sketch {
         info!("Sketches detected.");
-        let param_and_sketches = file_io::sketches_from_sketch(&command_params.ref_files);
-        if param_and_sketches.0.c != sketch_params.c || param_and_sketches.0.marker_c != sketch_params.marker_c {
-            warn!("Input parameter c = {}, m = {} is not equal to the sketch parameter c = {},m = {}. Using sketch parameters.", sketch_params.c, sketch_params.marker_c, param_and_sketches.0.c, param_and_sketches.0.marker_c);
+        let params;
+        (params, ref_sketches, flat) = file_io::indexed_sketches_from_sketch(&command_params.ref_files);
+        if params.c != sketch_params.c || params.marker_c != sketch_params.marker_c {
+            warn!("Input parameter c = {}, m = {} is not equal to the sketch parameter c = {},m = {}. Using sketch parameters.", sketch_params.c, sketch_params.marker_c, params.c, params.marker_c);
         }
-        ref_sketches = param_and_sketches.1;
-        sketch_params = param_and_sketches.0;
+        sketch_params = params;
     } else if command_params.individual_contig_r {
         ref_sketches = file_io::fastx_to_multiple_sketch_rewrite(
             &command_params.ref_files,
@@ -49,9 +50,9 @@ pub fn triangle(command_params: CommandParams, mut sketch_params: SketchParams) 
         std::process::exit(1)
     }
     let kmer_to_sketch = screen::kmer_to_sketch_from_refs(&ref_sketches);
-    let core = Core::new(&ref_sketches);
+    let core = Core::new(&ref_sketches, &flat);
     let mut ref_sketches = ref_sketches;
-    let indexes: Vec<_> = ref_sketches.par_iter_mut().map(|s| IndexedSeeds::take_from_sketch(s, &core)).collect();
+    let indexes = IndexedSeeds::from_block(&mut ref_sketches, &core, flat);
     let ref_sketches = ref_sketches;
     let counter: Mutex<usize> = Mutex::new(0);
     let first: Mutex<bool> = Mutex::new(true);

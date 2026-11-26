@@ -54,6 +54,40 @@ fn get_result_from_out(tsv_res : &str) -> Vec<AniResult>{
 }
 
 #[test]
+fn dist_accepts_flat_and_legacy_sketches_together() {
+    let folder = std::env::temp_dir().join(format!("skani-flat-{}", std::process::id()));
+    std::fs::create_dir(&folder).unwrap();
+    let legacy = folder.join("legacy");
+    let flat = folder.join("flat");
+    let run = |args: &[&str]| {
+        Command::cargo_bin("skani")
+            .unwrap()
+            .args(args)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone()
+    };
+    let reference = "./test_files/e.coli-EC590.fasta";
+    let query = "./test_files/e.coli-K12.fasta";
+    run(&["sketch", "-t", "1", "-o", legacy.to_str().unwrap(), reference, query]);
+    run(&["sketch", "-t", "1", "--flat-sketches", "-o", flat.to_str().unwrap(), query]);
+
+    let reference = legacy.join("e.coli-EC590.fasta.sketch");
+    let legacy_query = legacy.join("e.coli-K12.fasta.sketch");
+    let flat_query = flat.join("e.coli-K12.fasta.sketch");
+    let compare = |query: &std::path::Path| run(&[
+        "dist", "-t", "1", "-s", "0.01", "--min-af", "0",
+        "-q", query.to_str().unwrap(), "-r", reference.to_str().unwrap(),
+    ]);
+    let expected = compare(&legacy_query);
+    assert_eq!(expected.iter().filter(|&&b| b == b'\n').count(), 2);
+    assert_eq!(compare(&flat_query), expected);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn fast_test_small_genomes() {
     let out_line = run_skani(&["triangle", "-i", "-E", "./test_files/viruses.fna"], false);
     let results = get_result_from_out(&out_line);

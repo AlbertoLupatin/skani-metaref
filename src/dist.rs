@@ -13,11 +13,13 @@ pub fn dist(command_params: CommandParams, mut sketch_params: SketchParams) {
     let ref_sketches;
     let query_params;
     let query_sketches;
+    let mut ref_flat = Vec::new();
+    let mut query_flat = Vec::new();
     let now = Instant::now();
     if command_params.refs_are_sketch {
         let new_sketch_params;
         info!("Sketches detected.");
-        (new_sketch_params, ref_sketches) = file_io::sketches_from_sketch(
+        (new_sketch_params, ref_sketches, ref_flat) = file_io::indexed_sketches_from_sketch(
             &command_params.ref_files,
         );
         if new_sketch_params != sketch_params {
@@ -35,8 +37,8 @@ pub fn dist(command_params: CommandParams, mut sketch_params: SketchParams) {
             file_io::fastx_to_sketches(&command_params.ref_files, &sketch_params, true);
     }
     if command_params.queries_are_sketch {
-        (query_params, query_sketches) =
-            file_io::sketches_from_sketch(&command_params.query_files);
+        (query_params, query_sketches, query_flat) =
+            file_io::indexed_sketches_from_sketch(&command_params.query_files);
         if sketch_params != query_params && command_params.refs_are_sketch {
             panic!(
                 "Query sketch parameters were not equal to reference sketch parameters. Exiting."
@@ -87,11 +89,11 @@ pub fn dist(command_params: CommandParams, mut sketch_params: SketchParams) {
         kmer_to_sketch = KmerToSketch::default();
     }
 
-    let core = Core::new(&ref_sketches);
+    let core = Core::new(&ref_sketches, &ref_flat);
     let mut ref_sketches = ref_sketches;
     let mut query_sketches = query_sketches;
-    let ref_indexes: Vec<_> = ref_sketches.par_iter_mut().map(|s| IndexedSeeds::take_from_sketch(s, &core)).collect();
-    let query_indexes: Vec<_> = query_sketches.par_iter_mut().map(|s| IndexedSeeds::take_from_sketch(s, &core)).collect();
+    let ref_indexes = IndexedSeeds::from_block(&mut ref_sketches, &core, ref_flat);
+    let query_indexes = IndexedSeeds::from_block(&mut query_sketches, &core, query_flat);
     let ref_sketches = ref_sketches;
     let query_sketches = query_sketches;
     info!("Generating sketch time: {}", now.elapsed().as_secs_f32());

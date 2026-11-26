@@ -1,6 +1,10 @@
 //! Coordinate-ordered query seeds and a compact reference lookup for repeated comparisons.
 use std::borrow::Cow;
 use fxhash::FxHashMap;
+use rayon::prelude::*;
+use smallvec::SmallVec;
+use crate::params::SMALL_VEC_SIZE;
+use crate::sketch_format::FlatIndex;
 use crate::types::{Anchor, GnPosition, SeedBits, SeedPosition, Sketch};
 
 // The high bit identifies a range in the overflow vector. A singleton stores its
@@ -13,17 +17,31 @@ const EMPTY: u32 = u32::MAX;
 pub(crate) struct Core(FxHashMap<SeedBits, u32>);
 
 impl Core {
-    pub(crate) fn new(sketches: &[Sketch]) -> Self {
+    pub(crate) fn new(sketches: &[Sketch], flat_indexes: &[Option<FlatIndex>]) -> Self {
         let mut ids = FxHashMap::default();
-        let mut samples: Vec<_> = (0..sketches.len().min(8))
-            .filter_map(|i| sketches[i * sketches.len() / sketches.len().min(8)].kmer_seeds_k.as_ref())
+        let sample_count = sketches.len().min(8);
+        let mut samples: Vec<_> = (0..sample_count)
+            .filter_map(|i| {
+                let i = i * sketches.len() / sample_count;
+                let flat = flat_indexes.get(i).and_then(Option::as_ref);
+                let map = sketches[i].kmer_seeds_k.as_ref();
+                let count = flat.map(FlatIndex::len).or_else(|| map.map(|map| map.len()))?;
+                Some((count, flat, map))
+            })
             .collect();
-        samples.sort_by_key(|s| s.len());
-        let capacity = samples.get(samples.len() / 2).map_or(0, |s| s.len() * 2);
-        for sample in samples.into_iter().rev() {
-            let mut coords: Vec<_> = sample.iter().filter_map(|(&key, positions)| {
-                positions.first().map(|p| (p.contig_index, p.pos, key))
-            }).collect();
+        samples.sort_by_key(|sample| sample.0);
+        let capacity = samples.get(samples.len() / 2).map_or(0, |sample| sample.0 * 2);
+        for (_, flat, map) in samples.into_iter().rev() {
+            let mut coords: Vec<_> = if let Some(flat) = flat {
+                flat.runs().map(|(key, positions)| {
+                    let p = positions[0].seed();
+                    (p.contig_index, p.pos, key)
+                }).collect()
+            } else {
+                map.unwrap().iter().filter_map(|(&key, positions)| {
+                    positions.first().map(|p| (p.contig_index, p.pos, key))
+                }).collect()
+            };
             coords.sort_unstable();
             for (_, _, key) in coords {
                 if ids.len() >= capacity { return Self(ids); }
@@ -57,15 +75,39 @@ pub(crate) struct IndexedSeeds {
 }
 
 impl IndexedSeeds {
-    pub(crate) fn take_from_sketch(sketch: &mut Sketch, core: &Core) -> Self {
+    pub(crate) fn from_block(
+        sketches: &mut [Sketch],
+        core: &Core,
+        flat_indexes: Vec<Option<FlatIndex>>,
+    ) -> Vec<Self> {
+        if flat_indexes.iter().all(Option::is_none) {
+            return sketches.par_iter_mut()
+                .map(|sketch| Self::take_from_sketch(sketch, core, None))
+                .collect();
+        }
+        debug_assert_eq!(sketches.len(), flat_indexes.len());
+        sketches.par_iter_mut().zip(flat_indexes)
+            .map(|(sketch, flat)| Self::take_from_sketch(sketch, core, flat))
+            .collect()
+    }
+
+    fn take_from_sketch(sketch: &mut Sketch, core: &Core, flat: Option<FlatIndex>) -> Self {
         let map = sketch.kmer_seeds_k.take().unwrap_or_default();
-        let unique = map.len();
+        let unique = flat.as_ref().map_or(map.len(), FlatIndex::len);
         // A small sketch in a mixed-size panel must not allocate a table
         // sized for a large reference genome.
         let direct = core.0.len() <= unique.saturating_mul(4);
         let fallback_keys = if direct {
-            map.keys().filter(|key| !core.0.contains_key(key)).count()
+            if let Some(flat) = &flat {
+                flat.runs().filter(|(key, _)| !core.0.contains_key(key)).count()
+            } else {
+                map.keys().filter(|key| !core.0.contains_key(key)).count()
+            }
         } else { unique };
+        let position_count = flat.as_ref().map_or_else(
+            || map.values().map(|v| v.len()).sum(),
+            FlatIndex::position_count,
+        );
         let mut index = Self {
             core: vec![(0, EMPTY); if direct { core.0.len() } else { 0 }],
             repeat_ranges: Vec::new(),
@@ -75,10 +117,10 @@ impl IndexedSeeds {
             fallback: FxHashMap::with_capacity_and_hasher(fallback_keys, Default::default()),
             overflow: Vec::new(),
             coordinates: vec![Vec::new(); sketch.contigs.len()],
-            ordered: Vec::with_capacity(map.values().map(|v| v.len()).sum()),
+            ordered: Vec::with_capacity(position_count),
             unique,
         };
-        for (key, positions) in map {
+        let mut add_seed = |key, positions: SmallVec<[SeedPosition; SMALL_VEC_SIZE]>| {
             let count = positions.len() as u32;
             let (value, tag) = match positions.as_slice() {
                 [p] if p.contig_index < (1 << 22) => {
@@ -99,6 +141,15 @@ impl IndexedSeeds {
                 index.fallback.insert(key, (value, tag));
             }
             index.ordered.extend(positions.into_iter().map(|position| QuerySeed { key, core: id, position, count }));
+        };
+        if let Some(flat) = flat {
+            for (key, positions) in flat.runs() {
+                add_seed(key, positions.iter().map(|position| position.seed()).collect());
+            }
+        } else {
+            for (key, positions) in map {
+                add_seed(key, positions);
+            }
         }
         index.ordered.sort_unstable_by_key(|s| (s.position.contig_index, s.position.pos));
         for seed in &index.ordered {
@@ -219,9 +270,9 @@ mod tests {
             (4, vec![position(0, 14, 0, true)]),
             (5, vec![position(0, 11, 0, true), position(1, 15, 0, true)]),
         ]);
-        let core = Core::new(std::slice::from_ref(&reference));
-        let reference = IndexedSeeds::take_from_sketch(&mut reference, &core);
-        let query = IndexedSeeds::take_from_sketch(&mut query, &core);
+        let core = Core::new(std::slice::from_ref(&reference), &[]);
+        let reference = IndexedSeeds::take_from_sketch(&mut reference, &core, None);
+        let query = IndexedSeeds::take_from_sketch(&mut query, &core, None);
 
         let (anchors, coords) = reference.anchors(&query, 2, &mut 0);
         assert_eq!(
@@ -243,9 +294,9 @@ mod tests {
             (1, vec![position(0, 120, 1, false)]),
             (99, vec![position(1, 130, 0, true)]),
         ]);
-        let core = Core::new(std::slice::from_ref(&large));
-        let large = IndexedSeeds::take_from_sketch(&mut large, &core);
-        let small = IndexedSeeds::take_from_sketch(&mut small, &core);
+        let core = Core::new(std::slice::from_ref(&large), &[]);
+        let large = IndexedSeeds::take_from_sketch(&mut large, &core, None);
+        let small = IndexedSeeds::take_from_sketch(&mut small, &core, None);
         assert!(!large.core.is_empty());
         assert!(small.core.is_empty());
 

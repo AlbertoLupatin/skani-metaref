@@ -56,6 +56,12 @@ fn main() {
                         .help("Use individual sequences instead the entire file for multi-fastas. CURRENTLY DOES NOT WORK WITH `skani search`.")
                 )
                 .arg(Arg::new("output sketch folder").short('o').help("Output folder where sketch files are placed. Creates a folder if it does not exist, and overwrites the contents in folder if it does.").takes_value(true).required(true).display_order(1))
+                .arg(
+                    Arg::new("flat-sketches")
+                        .long("flat-sketches")
+                        .conflicts_with("aai")
+                        .help("Write standalone nucleotide sketches in the skani 0.4 flat format."),
+                )
                 .help_heading("PRESETS")
                 .arg(
                     Arg::new(MODE_SLOW)
@@ -597,7 +603,8 @@ fn main() {
     }
 
     if command_params.mode == params::Mode::Sketch {
-        sketch::sketch(command_params, sketch_params);
+        let flat = matches.subcommand_matches(params::SKETCH_STRING).unwrap().is_present("flat-sketches");
+        sketch::sketch_with_flat_output(command_params, sketch_params, flat);
     } else if command_params.mode == params::Mode::Search {
         search::search(command_params);
     } else if command_params.mode == params::Mode::Dist {

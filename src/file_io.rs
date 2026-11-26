@@ -1,6 +1,7 @@
 use crate::params::*;
 use std::fs::OpenOptions;
 use crate::seeding;
+use crate::sketch_format::{self, FlatIndex, LoadedSketch, ReadError};
 use crate::types::*;
 use fxhash::FxHashMap;
 use log::*;
@@ -658,9 +659,22 @@ pub fn write_query_ref_list(
 }
 
 pub fn sketches_from_sketch(ref_files: &Vec<String>) -> (SketchParams, Vec<Sketch>) {
+    let (params, sketches) = load_sketches(ref_files);
+    (params, sketches.into_iter().map(LoadedSketch::into_sketch).collect())
+}
+
+pub(crate) fn indexed_sketches_from_sketch(
+    ref_files: &[String],
+) -> (SketchParams, Vec<Sketch>, Vec<Option<FlatIndex>>) {
+    let (params, loaded) = load_sketches(ref_files);
+    let (sketches, indexes) = loaded.into_iter().map(|item| (item.sketch, item.flat)).unzip();
+    (params, sketches, indexes)
+}
+
+fn load_sketches(ref_files: &[String]) -> (SketchParams, Vec<LoadedSketch>) {
     const MAX_BUFFERED_SKETCH_BYTES: u64 = 4 * 1024 * 1024;
     let ret_sketch_params: Mutex<SketchParams> = Mutex::new(SketchParams::default());
-    let ret_ref_sketches: Mutex<Vec<Sketch>> = Mutex::new(vec![]);
+    let ret_ref_sketches: Mutex<Vec<LoadedSketch>> = Mutex::new(vec![]);
 
     ref_files.par_iter().for_each_init(Vec::new, |bytes, sketch_file| {
         if sketch_file.contains("markers.bin") {
@@ -678,24 +692,32 @@ pub fn sketches_from_sketch(ref_files: &Vec<String>) -> (SketchParams, Vec<Sketc
         let decoded = if let Some(metadata) = metadata {
             bytes.clear();
             bytes.reserve(metadata.len() as usize);
-            file.read_to_end(bytes).ok().and_then(|_| bincode::deserialize(bytes).ok())
+            file.read_to_end(bytes).map_err(|_| ReadError::Legacy)
+                .and_then(|_| sketch_format::from_bytes(bytes))
         } else {
-            bincode::deserialize_from(BufReader::new(file)).ok()
+            sketch_format::from_reader(BufReader::new(file))
         };
-        if let Some((params, sketch)) = decoded {
-            let mut locked_params = ret_sketch_params.lock().unwrap();
-            *locked_params = params;
-            let mut locked_sketches = ret_ref_sketches.lock().unwrap();
-            locked_sketches.push(sketch);
-        } else {
-            error!("{} is not a valid .sketch file or is corrupted.", sketch_file);
+        match decoded {
+            Ok((params, sketch)) => {
+                let mut locked_params = ret_sketch_params.lock().unwrap();
+                *locked_params = params;
+                let mut locked_sketches = ret_ref_sketches.lock().unwrap();
+                locked_sketches.push(sketch);
+            }
+            Err(ReadError::Flat(reason)) => {
+                error!("Cannot read flat sketch {}. {}", sketch_file, reason);
+                std::process::exit(1);
+            }
+            Err(ReadError::Legacy) => {
+                error!("{} is not a valid .sketch file or is corrupted.", sketch_file);
+            }
         }
     });
 
     let ret_sketch_params = ret_sketch_params.into_inner().unwrap();
     let mut ret_ref_sketches = ret_ref_sketches.into_inner().unwrap();
 
-    ret_ref_sketches.sort_by(|x, y| x.file_name.cmp(&y.file_name));
+    ret_ref_sketches.sort_by(|x, y| x.sketch.file_name.cmp(&y.sketch.file_name));
     (ret_sketch_params, ret_ref_sketches)
 }
 

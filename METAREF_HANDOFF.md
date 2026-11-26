@@ -43,6 +43,36 @@ All 19 tests passed. The benchmark headers and full TSV row multisets matched. T
 results checked across `dist` and `triangle` matched bit for bit, including confidence intervals
 where requested. Production throughput and peak memory at 40–61 threads still need to be measured.
 
+## Optional flat nucleotide sketches
+
+`skani sketch --flat-sketches` writes the versioned standalone sketch layout from skani 0.4. Files
+still use the `.sketch` extension. Legacy sketches remain the default and both layouts can share an
+input list. `dist` and `triangle` build their block indexes directly from the flat seed arrays.
+For AAI, use the legacy format to retain reading-frame information. The folder's `markers.bin`
+continues to support this fork's `search`. [Upstream skani 0.4.0](https://github.com/bluenote-1577/skani/releases/tag/v0.4.0)
+
+```bash
+skani sketch --flat-sketches -t "$T" -l batch.txt -o tmp_dir
+```
+
+A local 64 × 80 nucleotide block gave the same printed ANI and AF on upstream 0.4 and MetaRef
+`64655b6`. With one thread the comparison stage took 4.35 s upstream and 1.47 s in MetaRef.
+The flat format is used with MetaRef's existing comparison code.
+
+Separate sketch files were 43% smaller on the synthetic fixtures. The timings below are medians
+of five alternating runs per build, using two threads and the production `dist | pigz` flags.
+Startup includes reading all sketches and building the block indexes.
+
+| Block | Startup, legacy → flat | Wall time, legacy → flat | Peak RSS, legacy → flat |
+| --- | ---: | ---: | ---: |
+| 48 × 96, collinear | 0.144 → 0.115 s | 0.733 → 0.702 s | 96 → 103 MiB |
+| 64 × 80, fragmented with inverted marker index | 0.171 → 0.123 s | 0.942 → 0.908 s | 148 → 120 MiB |
+| 48 × 96, indel-heavy | 0.153 → 0.112 s | 0.797 → 0.740 s | 134 → 109 MiB |
+
+All 22 tests passed. The format comparison matched 23,021 raw pair results across `dist` and `triangle`, including
+mixed-format lists and confidence intervals. Both binaries read the flat nucleotide files produced
+by the other on the 64 × 80 sample. `search` returned the same 576 rows from either sketch folder.
+
 ## Next steps
 
 1. Run the included benchmark on an allocated cluster compute node, starting with a representative large SGB and the production thread count. Use the handoff build at `70eaaac` as the baseline to measure the follow-up optimization. Use absolute binary paths and run where relative sketch paths resolve. The final argument caps each list independently using evenly spaced entries. The script runs each binary once with `pigz`, compares the full TSV header and row multiset, and prints pipeline wall time and skani peak RSS.
