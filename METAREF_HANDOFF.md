@@ -1,0 +1,36 @@
+# MetaRefSGB skani handoff
+
+Read this first. The exact production configuration is also recorded in [METAREF_USAGE.md](METAREF_USAGE.md). The workflow is already mapped below.
+
+## Production workload
+
+- The pipeline sketches new FASTA assemblies once in batches of 500 with `skani sketch -t T -l batch.txt -o tmp_dir`. Pairwise jobs consume saved `.sketch` files from text lists with one path per line.
+- Mash selects candidate SGBs first. The main skani job compares input members of one SGB against that SGB's database members. The largest documented block was 5,111 × 9,999 (51.1 million pairs) at 61 threads on cm7 (Intel Sapphire Rapids). The original MetaRef fork sustained 12.8–13.7k pairs/s. A 10k × 10k block was estimated at 46 GB of text and 72 GB peak RSS.
+- Keep query/reference orientation, list membership, and the existing block boundaries (at most 10,000 genomes per list). `triangle` and `dist` can return different values. Thread count can change TSV row order. Defaults for `-c`, `-m`, and `-k` are used.
+- The small-block policy runs up to 12 jobs at once, typically 8 threads each. Large blocks use lanes of about 40 threads, with 10M+ pair blocks eligible for remote execution. Thread scaling is sublinear, so test with the allocation the pipeline actually gives the job.
+
+```bash
+skani dist -t "$T" -s 0.01 --min-af 0 --ql "$query_list" --rl "$ref_list" | pigz > block.tsv.gz
+skani triangle -t "$T" -s 0.01 --min-af 0 -l "$list" | pigz > block.tri.gz
+```
+
+`-s 0.01` sets the permissive marker screen. `--min-af 0` leaves AF filtering to the pipeline, which applies 15% later. In indexed screening the existing strict threshold requires two shared markers at this setting. Preserve screening behavior as well as unrounded ANI and AF.
+
+## Candidate and evidence
+
+- Baseline is the original MetaRef fork at `d4b42e3`. Candidate code is commit `2f580b9` on `codex/metaref-indexed-blocks`. Both identify as skani 0.2.2. Build with `cargo build --release --locked`.
+- The candidate indexes shared k-mers once per block, keeps exact lookup for other keys, reuses sorted seed coordinates, and avoids repeated allocation and candidate scans in chaining where the winner can be established exactly. It stops marker counting at the existing acceptance threshold when safe. The `dist` writer releases ranked query groups in batches so it need not hold thousands of queries' results at once.
+- All 18 tests passed. A differential check of 784 ordered pairs found bit-identical ANI, AF, CI, and other result fields. The fixtures included real assemblies, repeats, and reverse-complemented contigs.
+- One local end-to-end `dist` timing with the production flags, one thread, and 32 × 64 related synthetic sketches was 1.60 s for the original fork and 0.80 s for the candidate. Peak RSS was 91 MiB and 57 MiB respectively. All 2,048 TSV rows matched byte-for-byte. Neither the 61-thread speedup nor production-block peak RSS has been measured.
+
+## Next steps
+
+1. Run the included benchmark once on an allocated cluster compute node, starting with a representative large SGB and the production thread count. Use absolute binary paths and run where relative sketch paths resolve. The final argument caps each list independently using evenly spaced entries. The script runs each binary once with `pigz`, compares the full TSV header and row multiset, and prints pipeline wall time and skani peak RSS.
+
+   ```bash
+   scripts/bench_metaref_dist.sh /path/to/original/skani /path/to/candidate/skani \
+     /path/to/query.list /path/to/ref.list 61 256
+   ```
+
+2. Record the script output, node model, thread allocation, and full query/reference counts. If the sample is exact and materially faster, validate one real production block before rolling out. Preserve the same query/reference lists and compare all decompressed rows with multiplicity while allowing row order to vary.
+3. Use the production result to pick any further work. If the gap is mostly in the compressed pipeline, inspect output and compression throughput. If skani dominates, inspect scaling and locality with the actual node allocation before changing the code or adding a hardware-specific build. The candidate currently uses a portable release build.
