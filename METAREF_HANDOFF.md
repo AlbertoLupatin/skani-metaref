@@ -23,12 +23,32 @@ skani triangle -t "$T" -s 0.01 --min-af 0 -l "$list" | pigz > block.tri.gz
 - All 18 tests passed. A differential check of 784 ordered pairs found bit-identical ANI, AF, CI, and other result fields. The fixtures included real assemblies, repeats, and reverse-complemented contigs.
 - One local end-to-end `dist` timing with the production flags, one thread, and 32 × 64 related synthetic sketches was 1.60 s for the original fork and 0.80 s for the candidate. Peak RSS was 91 MiB and 57 MiB respectively. All 2,048 TSV rows matched byte-for-byte. Neither the 61-thread speedup nor production-block peak RSS has been measured.
 
+## Follow-up optimization
+
+- The seed index uses `FxHashMap` for keys outside the shared table. Chaining skips interval sorting and overlap searches when there is at most one interval per chunk and the reference ranges are already disjoint and ordered. ANI estimation defers extra seed counts until the fragment can qualify for the existing correction.
+- Regular sketch files up to 4 MiB are decoded from a reusable input buffer. Larger sketches use streaming deserialization. Existing `.sketch` files use the same format.
+
+Local `dist | pigz` results against `70eaaac` used the production flags on saved sketches from synthetic
+1.8 Mb assemblies. Each wall time is the median of five alternating runs per build at two skani threads
+on an AMD EPYC 9V74 VM with a two-CPU quota.
+
+| Block | Handoff build | Follow-up | Wall time reduction |
+| --- | ---: | ---: | ---: |
+| 48 × 96, collinear | 0.854 s | 0.721 s | 15.6% |
+| 48 × 96, fragmented | 0.959 s | 0.866 s | 9.7% |
+| 48 × 96, indel-heavy | 0.929 s | 0.801 s | 13.8% |
+| 64 × 80, fragmented with inverted marker index | 1.075 s | 0.895 s | 16.8% |
+
+All 19 tests passed. The benchmark headers and full TSV row multisets matched. The 22,509 raw pair
+results checked across `dist` and `triangle` matched bit for bit, including confidence intervals
+where requested. Production throughput and peak memory at 40–61 threads still need to be measured.
+
 ## Next steps
 
-1. Run the included benchmark once on an allocated cluster compute node, starting with a representative large SGB and the production thread count. Use absolute binary paths and run where relative sketch paths resolve. The final argument caps each list independently using evenly spaced entries. The script runs each binary once with `pigz`, compares the full TSV header and row multiset, and prints pipeline wall time and skani peak RSS.
+1. Run the included benchmark on an allocated cluster compute node, starting with a representative large SGB and the production thread count. Use the handoff build at `70eaaac` as the baseline to measure the follow-up optimization. Use absolute binary paths and run where relative sketch paths resolve. The final argument caps each list independently using evenly spaced entries. The script runs each binary once with `pigz`, compares the full TSV header and row multiset, and prints pipeline wall time and skani peak RSS.
 
    ```bash
-   scripts/bench_metaref_dist.sh /path/to/original/skani /path/to/candidate/skani \
+   scripts/bench_metaref_dist.sh /path/to/handoff/skani /path/to/candidate/skani \
      /path/to/query.list /path/to/ref.list 61 256
    ```
 

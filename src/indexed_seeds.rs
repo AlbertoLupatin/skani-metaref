@@ -35,13 +35,6 @@ impl Core {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Slot {
-    key: SeedBits,
-    value: u32,
-    tag: u32,
-}
-
 #[derive(Clone)]
 struct QuerySeed {
     key: SeedBits,
@@ -52,8 +45,7 @@ struct QuerySeed {
 
 pub(crate) struct IndexedSeeds {
     core: Vec<(u32, u32)>,
-    slots: Vec<Slot>,
-    shift: u32,
+    fallback: FxHashMap<SeedBits, (u32, u32)>,
     distinct_coordinates: bool,
     repeat_ranges: Vec<std::ops::Range<usize>>,
     pub(crate) quantiles: [u32; 3],
@@ -71,18 +63,16 @@ impl IndexedSeeds {
         // A small sketch in a mixed-size panel must not allocate a table
         // sized for a large reference genome.
         let direct = core.0.len() <= unique.saturating_mul(4);
-        let uncommon = if direct {
+        let fallback_keys = if direct {
             map.keys().filter(|key| !core.0.contains_key(key)).count()
         } else { unique };
-        let size = (uncommon + uncommon / 2 + 1).max(2).next_power_of_two();
         let mut index = Self {
             core: vec![(0, EMPTY); if direct { core.0.len() } else { 0 }],
             repeat_ranges: Vec::new(),
             distinct_coordinates: true,
             quantiles: crate::chain::length_quantiles(&sketch.contig_lengths),
             mean_length: sketch.contig_lengths.iter().map(|&n| f64::from(n)).sum::<f64>() / sketch.contig_lengths.len() as f64,
-            slots: vec![Slot { key: 0, value: 0, tag: EMPTY }; size],
-            shift: 32 - size.trailing_zeros(),
+            fallback: FxHashMap::with_capacity_and_hasher(fallback_keys, Default::default()),
             overflow: Vec::new(),
             coordinates: vec![Vec::new(); sketch.contigs.len()],
             ordered: Vec::with_capacity(map.values().map(|v| v.len()).sum()),
@@ -106,11 +96,7 @@ impl IndexedSeeds {
             if direct && id != EMPTY {
                 index.core[id as usize] = (value, tag);
             } else {
-                let mut slot = index.home(key);
-                while index.slots[slot].tag != EMPTY {
-                    slot = (slot + 1) & (size - 1);
-                }
-                index.slots[slot] = Slot { key, value, tag };
+                index.fallback.insert(key, (value, tag));
             }
             index.ordered.extend(positions.into_iter().map(|position| QuerySeed { key, core: id, position, count }));
         }
@@ -125,23 +111,6 @@ impl IndexedSeeds {
         index
     }
 
-    #[inline]
-    fn home(&self, key: SeedBits) -> usize {
-        (key.wrapping_mul(0x9e3779b9) >> self.shift) as usize
-    }
-
-    #[inline]
-    fn lookup(&self, key: SeedBits) -> Slot {
-        let mut i = self.home(key);
-        loop {
-            let slot = self.slots[i];
-            if slot.tag == EMPTY || slot.key == key {
-                return slot;
-            }
-            i = (i + 1) & (self.slots.len() - 1);
-        }
-    }
-
     pub(crate) fn len(&self) -> usize { self.unique }
 
     pub(crate) fn anchors<'a>(&self, query: &'a Self, band: usize, hit_count: &mut usize) -> (Vec<Anchor>, Vec<Cow<'a, [GnPosition]>>) {
@@ -153,17 +122,16 @@ impl IndexedSeeds {
         let mut last = None;
         for (i, seed) in query.ordered.iter().enumerate() {
             if seed.count as usize > band { rejected.push(i); continue; }
-            let slot = if !self.core.is_empty() && seed.core != EMPTY {
-                let (value, tag) = self.core[seed.core as usize];
-                Slot { key: seed.key, value, tag }
+            let (value, tag) = if !self.core.is_empty() && seed.core != EMPTY {
+                self.core[seed.core as usize]
             } else {
-                self.lookup(seed.key)
+                self.fallback.get(&seed.key).copied().unwrap_or((0, EMPTY))
             };
             let q = &seed.position;
-            if slot.tag == EMPTY {
+            if tag == EMPTY {
                 continue;
             }
-            if band == 0 || (slot.tag == OVERFLOW && self.repeat_ranges[slot.value as usize].len() > band) {
+            if band == 0 || (tag == OVERFLOW && self.repeat_ranges[value as usize].len() > band) {
                 rejected.push(i);
                 continue;
             }
@@ -174,12 +142,12 @@ impl IndexedSeeds {
                 group = anchors.len();
                 last = Some(coord);
             }
-            if slot.tag < OVERFLOW {
-                anchors.push(Anchor::new(&(slot.value, slot.tag >> 9), &(q.pos, q.contig_index),
-                    (slot.tag >> 1) as u8, q.phase, (slot.tag & 1 != 0) != q.canonical));
+            if tag < OVERFLOW {
+                anchors.push(Anchor::new(&(value, tag >> 9), &(q.pos, q.contig_index),
+                    (tag >> 1) as u8, q.phase, (tag & 1 != 0) != q.canonical));
             } else {
                 let start = anchors.len();
-                for r in &self.overflow[self.repeat_ranges[slot.value as usize].clone()] {
+                for r in &self.overflow[self.repeat_ranges[value as usize].clone()] {
                     anchors.push(Anchor::new(&(r.pos, r.contig_index), &(q.pos, q.contig_index),
                         r.phase, q.phase, r.canonical != q.canonical));
                 }

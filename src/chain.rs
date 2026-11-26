@@ -24,38 +24,21 @@ fn switch_qr(med_ctg_len_r: f64, med_ctg_len_q: f64, q_sk_len: f64,r_sk_len: f64
     }
 }
 
-fn mean(data: &[f64]) -> Option<f64> {
-    let sum = data.iter().sum::<f64>() as f64;
-    let count = data.len() as f64;
-    if data.len() > 0{
-        return Some(sum/count);
+fn std_deviation(estimates: &[(f64, usize)]) -> f64 {
+    if estimates.is_empty() {
+        return 0.0;
     }
-    else{
-        return None;
-    }
+    let count = estimates.len() as f64;
+    let mean = estimates.iter().map(|&(ani, _)| ani).sum::<f64>() / count;
+    let variance = estimates.iter().map(|&(ani, _)| {
+        let diff = mean - ani;
+        diff * diff
+    }).sum::<f64>() / count;
+    variance.sqrt()
 }
 
-fn std_deviation(data: &[f64]) -> f64 {
-    let count = data.len();
-    let data_mean = mean(&data);
-    if data_mean.is_none(){
-        return 0.
-    }
-    else{
-        let data_mean = data_mean.unwrap();
-        let variance = data.iter().map(|value| {
-            let diff = data_mean - (*value);
-
-            diff * diff
-        }).sum::<f64>() / count as f64;
-
-        variance.sqrt()
-    }
-}
-
-fn bootstrap_interval(ani_ests: &Vec<(f64,usize)>) -> (f64,f64,f64){
-    let ani_est_no_mult = ani_ests.iter().map(|x| x.0).collect::<Vec<f64>>();
-    let std = std_deviation(&ani_est_no_mult);
+fn bootstrap_interval(ani_ests: &[(f64, usize)]) -> (f64, f64, f64) {
+    let std = std_deviation(ani_ests);
     let mut res = vec![];
     let mut mult_ani_ests = vec![];
     fastrand::seed(7);
@@ -253,7 +236,6 @@ fn calculate_ani(
     let mut num_chains = 0;
     let mut covered_ranges = SmallVec::<[(GnPosition, GnPosition); 4]>::new();
     for (i, intervals) in int_chunks.iter().enumerate() {
-        covered_ranges.clear();
         let mut total_anchors = 0;
         let mut total_bases_contained_query = 0;
         let mut _total_bases_contained_ref = 0;
@@ -292,11 +274,6 @@ fn calculate_ani(
                     + 2 * c;
             }
 
-            let start =
-                (i32::max(int.interval_on_query.0 as i32 - c as i32, 0)) as u32;
-            let stop = int.interval_on_query.1 + c;
-            covered_ranges.push((start, stop));
-            //interval_vec.insert(int_insert, i);
             if sensitive_af{
                 total_query_bases +=  int.query_range_len() - int.overlap + 2 * c + k as GnPosition;
                 total_ref_range +=  int.query_range_len() - int.overlap + 2 * c + k as GnPosition;
@@ -320,8 +297,6 @@ fn calculate_ani(
         }
 
         let seeds = anchor_chunks.seeds(i);
-        let num_seeds_in_intervals = covered_seed_count(seeds, &mut covered_ranges);
-
         let mut left_spacing_est =  0;
         let mut right_spacing_est = 0;
         let switched_ref_sketch;
@@ -371,38 +346,31 @@ fn calculate_ani(
         }
 //        dbg!(right_spacing_est, left_spacing_est);
         
-        //        let spacing_est = (total_range_query.1 - total_range_query.0
-        //            + 2 * ref_sketch.c as GnPosition)
-        //            / num_seeds_in_intervals as GnPosition;
-        let first = seeds.partition_point(|&pos| pos < total_range_query.0.saturating_sub(left_spacing_est));
-        let upper_lower_seeds = seeds[first..].partition_point(|&pos| pos <= total_range_query.1 + right_spacing_est);
-
         let mut anchors_in_chunk_considered = seeds.len();
-        let putative_ani = f64::powf(
-//                        total_anchors as f64 / (upper_lower_seeds) as f64,
-            total_anchors as f64 / (num_seeds_in_intervals) as f64,
-            1. / k as f64,
-        );
-        if putative_ani > 0.950
-//            && total_bases_contained_query > ref_sketch.c as GnPosition * 20
-            //&& total_bases_contained_query > c  * 3 * (upper_lower_seeds / total_anchors) as GnPosition
+        // Only shorter nucleotide alignments can use the seed-coverage correction.
+        if !map_params.amino_acid
             && total_bases_contained_query > c * 4
-            && !map_params.amino_acid
-            && total_range_query.1 - total_range_query.0 < (CHUNK_SIZE_DNA * 9 / 10) as GnPosition 
-            && anchors_in_chunk_considered as f64 > 1.05 * upper_lower_seeds as f64 
+            && total_range_query.1 - total_range_query.0 < (CHUNK_SIZE_DNA * 9 / 10) as GnPosition
         {
-            //                        anchors_in_chunk_considered = num_seeds_in_intervals;
-            trace!("putative ani filter {} -> {}", anchors_in_chunk_considered, upper_lower_seeds);
-            anchors_in_chunk_considered = upper_lower_seeds;
-        }
-
-        let test = false;
-        if test{
-            if right_spacing_est != 0 || left_spacing_est != 0{
-                anchors_in_chunk_considered = upper_lower_seeds;
-            }
-            else{
-                anchors_in_chunk_considered = seeds.len();
+            let first = seeds.partition_point(|&pos| {
+                pos < total_range_query.0.saturating_sub(left_spacing_est)
+            });
+            let upper_lower_seeds = seeds[first..].partition_point(|&pos| {
+                pos <= total_range_query.1 + right_spacing_est
+            });
+            if anchors_in_chunk_considered as f64 > 1.05 * upper_lower_seeds as f64 {
+                covered_ranges.clear();
+                covered_ranges.extend(intervals.iter().map(|interval| {
+                    let start = (interval.interval_on_query.0 as i32 - c as i32).max(0) as u32;
+                    (start, interval.interval_on_query.1 + c)
+                }));
+                let num_seeds_in_intervals = covered_seed_count(seeds, &mut covered_ranges);
+                let putative_ani = (total_anchors as f64 / num_seeds_in_intervals as f64)
+                    .powf(1. / k as f64);
+                if putative_ani > 0.950 {
+                    trace!("putative ani filter {} -> {}", anchors_in_chunk_considered, upper_lower_seeds);
+                    anchors_in_chunk_considered = upper_lower_seeds;
+                }
             }
         }
 
@@ -522,7 +490,7 @@ fn calculate_ani(
     let ci_std = if map_params.need_ci {
         bootstrap_interval(&ani_ests)
     } else {
-        (0., 1., std_deviation(&ani_ests.iter().map(|x| x.0).collect::<Vec<f64>>()))
+        (0., 1., std_deviation(&ani_ests))
     };
     let ci = (ci_std.0, ci_std.1);
     let std = ci_std.2;
@@ -1694,15 +1662,66 @@ mod chain_tests {
             }
         }
     }
+
+    #[test]
+    fn accepts_disjoint_reverse_chains_and_checks_overlapping_ones_by_score() {
+        let first = ChainInterval {
+            interval_on_query: (0, 100),
+            interval_on_ref: (100, 200),
+            score: 20.0,
+            reverse_chain: true,
+            ..Default::default()
+        };
+        let mut second = ChainInterval {
+            interval_on_query: (200, 300),
+            interval_on_ref: (0, 100),
+            score: 40.0,
+            chunk_id: 1,
+            reverse_chain: true,
+            ..Default::default()
+        };
+        let accepted = get_nonoverlapping_chains(&mut [first.clone(), second.clone()], 2);
+        assert_eq!(accepted[0].as_slice(), std::slice::from_ref(&first));
+        assert_eq!(accepted[1].as_slice(), std::slice::from_ref(&second));
+
+        second.interval_on_ref = (80, 180);
+        let accepted = get_nonoverlapping_chains(&mut [first, second.clone()], 2);
+        assert!(accepted[0].is_empty());
+        assert_eq!(accepted[1].as_slice(), std::slice::from_ref(&second));
+    }
 }
 
 fn get_nonoverlapping_chains(
     intervals: &mut [ChainInterval],
     num_chunks: usize,
 ) -> Vec<SmallVec<[ChainInterval; 1]>> {
+    let mut accepted = vec![SmallVec::<[ChainInterval; 1]>::new(); num_chunks];
+    // The intervals arrive in chunk order. With one per chunk and disjoint,
+    // monotone ranges on a single reference contig, every interval is accepted
+    // regardless of score. Chunks already partition the query coordinates.
+    if let Some(first) = intervals.first() {
+        let reverse = first.reverse_chain;
+        let disjoint = intervals.windows(2).all(|pair| {
+            let (a, b) = (&pair[0], &pair[1]);
+            a.chunk_id < b.chunk_id
+                && a.ref_contig == b.ref_contig
+                && if reverse {
+                    b.interval_on_ref.1 <= a.interval_on_ref.0
+                } else {
+                    a.interval_on_ref.1 <= b.interval_on_ref.0
+                }
+        });
+        if disjoint {
+            for interval in intervals {
+                accepted[interval.chunk_id].push(interval.clone());
+            }
+            trace!("Bases rescued by small overlapping orthologous threshold: 0");
+            return accepted;
+        }
+    }
+
     intervals.sort_by(|x, y| y.partial_cmp(x).unwrap());
     let mut reference_trees = FxHashMap::default();
-    let mut accepted = vec![SmallVec::<[ChainInterval; 1]>::new(); num_chunks];
     let mut bases_added = 0u64;
     for interval in intervals.iter() {
         let (qs, qe) = interval.interval_on_query;

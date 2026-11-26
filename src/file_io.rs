@@ -9,7 +9,7 @@ use rand::seq::SliceRandom;
 use rand::thread_rng;
 use rayon::prelude::*;
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::sync::Mutex;
 
 fn write_header(writer: &mut impl Write, id_str: &str, ci: bool, verbose: bool) {
@@ -658,36 +658,39 @@ pub fn write_query_ref_list(
 }
 
 pub fn sketches_from_sketch(ref_files: &Vec<String>) -> (SketchParams, Vec<Sketch>) {
+    const MAX_BUFFERED_SKETCH_BYTES: u64 = 4 * 1024 * 1024;
     let ret_sketch_params: Mutex<SketchParams> = Mutex::new(SketchParams::default());
     let ret_ref_sketches: Mutex<Vec<Sketch>> = Mutex::new(vec![]);
 
-    (0..ref_files.len())
-        .collect::<Vec<usize>>()
-        .into_par_iter()
-        .for_each(|i| {
-            let sketch_file = &ref_files[i];
-            if !sketch_file.contains("markers.bin") {
-                let f = File::open(sketch_file);
-                if f.is_err() {
-                    error!("Problem reading sketch file {}. Perhaps your file path is wrong? Exiting.", sketch_file);
-                    std::process::exit(1)
-                }
-                let reader = BufReader::new(f.unwrap());
-                let res: Result<(SketchParams, Sketch), _> = bincode::deserialize_from(reader);
-                if res.is_ok() {
-                    let (temp_sketch_param, temp_ref_sketch) = res.unwrap();
-                    let mut locked = ret_sketch_params.lock().unwrap();
-                    *locked = temp_sketch_param;
-                    let mut locked = ret_ref_sketches.lock().unwrap();
-                    locked.push(temp_ref_sketch);
-                } else if sketch_file != "markers.bin" {
-                    error!(
-                        "{} is not a valid .sketch file or is corrupted.",
-                        sketch_file
-                    );
-                }
-            }
+    ref_files.par_iter().for_each_init(Vec::new, |bytes, sketch_file| {
+        if sketch_file.contains("markers.bin") {
+            return;
+        }
+        let Ok(mut file) = File::open(sketch_file) else {
+            error!("Problem reading sketch file {}. Perhaps your file path is wrong? Exiting.", sketch_file);
+            std::process::exit(1)
+        };
+        // Slice deserialization avoids a reader call for every field. Stream
+        // large sketches to bound the extra memory needed by parallel loading.
+        let metadata = file.metadata().ok().filter(|m| {
+            m.is_file() && m.len() <= MAX_BUFFERED_SKETCH_BYTES
         });
+        let decoded = if let Some(metadata) = metadata {
+            bytes.clear();
+            bytes.reserve(metadata.len() as usize);
+            file.read_to_end(bytes).ok().and_then(|_| bincode::deserialize(bytes).ok())
+        } else {
+            bincode::deserialize_from(BufReader::new(file)).ok()
+        };
+        if let Some((params, sketch)) = decoded {
+            let mut locked_params = ret_sketch_params.lock().unwrap();
+            *locked_params = params;
+            let mut locked_sketches = ret_ref_sketches.lock().unwrap();
+            locked_sketches.push(sketch);
+        } else {
+            error!("{} is not a valid .sketch file or is corrupted.", sketch_file);
+        }
+    });
 
     let ret_sketch_params = ret_sketch_params.into_inner().unwrap();
     let mut ret_ref_sketches = ret_ref_sketches.into_inner().unwrap();
