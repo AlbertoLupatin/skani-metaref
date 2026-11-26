@@ -134,7 +134,8 @@ pub fn map_params_from_sketch <'a>(
         median: command_params.median,
         bp_chain_band,
         min_length_cover,
-        model
+        model,
+        need_ci: command_params.est_ci || command_params.detailed_out,
     }
 }
 
@@ -143,7 +144,30 @@ pub fn chain_seeds(
     query_sketch: &Sketch,
     map_params: MapParams,
 ) -> AniEstResult {
-    let (anchor_chunks, switched) = get_anchors(ref_sketch, query_sketch, &map_params);
+    chain_seeds_impl(ref_sketch, query_sketch, None, map_params)
+}
+
+/// Same result as `chain_seeds`, with the k-mer tables of both sketches given as pre-flattened,
+/// k-mer-sorted arrays (built once per sketch with FlatSeeds::from_sketch). The anchors are then
+/// collected by a sequential merge of the two sorted k-mer lists instead of one random hash probe
+/// per query k-mer. (MetaRef patch.)
+pub fn chain_seeds_flat(
+    ref_sketch: &Sketch,
+    query_sketch: &Sketch,
+    ref_flat: &FlatSeeds,
+    query_flat: &FlatSeeds,
+    map_params: MapParams,
+) -> AniEstResult {
+    chain_seeds_impl(ref_sketch, query_sketch, Some((ref_flat, query_flat)), map_params)
+}
+
+fn chain_seeds_impl(
+    ref_sketch: &Sketch,
+    query_sketch: &Sketch,
+    flats: Option<(&FlatSeeds, &FlatSeeds)>,
+    map_params: MapParams,
+) -> AniEstResult {
+    let (anchor_chunks, switched) = get_anchors(ref_sketch, query_sketch, flats, &map_params);
     let chain_results = chain_anchors_ani(&anchor_chunks, &map_params);
     let mut good_intervals = vec![];
     for i in 0..anchor_chunks.chunks.len() {
@@ -468,7 +492,13 @@ fn calculate_ani(
     let mut final_ani = weighted_avg / total_multiplicitiy as f64;
 
 //    let (upper, lower) = z_interval(&ani_ests);
-    let ci_std = bootstrap_interval(&ani_ests);
+    // The resampled CI is only ever printed with --ci/--detailed; std (regression feature) is the same
+    // std_deviation bootstrap_interval computes before resampling. (MetaRef patch.)
+    let ci_std = if map_params.need_ci {
+        bootstrap_interval(&ani_ests)
+    } else {
+        (0., 1., std_deviation(&ani_ests.iter().map(|x| x.0).collect::<Vec<f64>>()))
+    };
     let ci = (ci_std.0, ci_std.1);
     let std = ci_std.2;
     let covered_query = f64::min(
@@ -592,14 +622,304 @@ pub fn score_anchors(anchor_curr: &Anchor, anchor_past: &Anchor, map_params: &Ma
 
 
 
+
+/// A sketch's k-mer table flattened into k-mer-sorted arrays (MetaRef patch): `kmers` ascending,
+/// the positions of kmers[i] are positions[offsets[i]..offsets[i+1]], in the order they had in the
+/// hash map's SmallVec. Built once per sketch and shared by every pair it takes part in.
+#[derive(Default)]
+pub struct FlatSeeds {
+    pub kmers: Vec<SeedBits>,
+    pub offsets: Vec<u32>,
+    pub positions: Vec<SeedPosition>,
+    /// the same seeds as `positions`, ordered by (contig_index, pos)
+    pub po_positions: Vec<SeedPosition>,
+    /// for each entry of `positions` (k-mer order), its index in `po_positions`
+    pub rank_of_entry: Vec<u32>,
+}
+
+impl FlatSeeds {
+    pub fn from_sketch(sketch: &Sketch) -> FlatSeeds {
+        let map = match sketch.kmer_seeds_k.as_ref() {
+            Some(m) => m,
+            None => return FlatSeeds { kmers: vec![], offsets: vec![0], positions: vec![], po_positions: vec![], rank_of_entry: vec![] },
+        };
+        let mut kmers: Vec<SeedBits> = map.keys().copied().collect();
+        kmers.sort_unstable();
+        let mut offsets = Vec::with_capacity(kmers.len() + 1);
+        let mut positions = Vec::with_capacity(map.values().map(|v| v.len()).sum());
+        offsets.push(0u32);
+        for kmer in kmers.iter() {
+            positions.extend(map[kmer].iter().cloned());
+            offsets.push(positions.len() as u32);
+        }
+        let mut pos_order: Vec<u32> = (0..positions.len() as u32).collect();
+        pos_order.sort_unstable_by_key(|&e| (positions[e as usize].contig_index, positions[e as usize].pos, e));
+        let po_positions: Vec<SeedPosition> = pos_order.iter().map(|&e| positions[e as usize].clone()).collect();
+        let mut rank_of_entry = vec![0u32; positions.len()];
+        for (t, &e) in pos_order.iter().enumerate() {
+            rank_of_entry[e as usize] = t as u32;
+        }
+        FlatSeeds { kmers, offsets, positions, po_positions, rank_of_entry }
+    }
+
+    #[inline(always)]
+    pub fn positions_of(&self, i: usize) -> &[SeedPosition] {
+        &self.positions[self.offsets[i] as usize..self.offsets[i + 1] as usize]
+    }
+}
+
+#[inline(always)]
+fn bits_needed(x: u32) -> u32 {
+    32 - x.leading_zeros()
+}
+
+/// Sorts exactly like `anchors.sort_unstable()` (derived Ord: query_contig, query_pos, ref_contig,
+/// ref_pos, ref_phase, query_phase, reverse_match). Each anchor is packed into an integer key with
+/// the fields in that order of significance, using only as many bits per field as this anchor set
+/// needs; the packing is an order-preserving bijection, and anchors with equal keys are equal in
+/// every field, so the sorted sequence is the same one. u64 keys are radix-sorted; if the fields
+/// need more than 64 bits, u128 keys with sort_unstable; more than 128, the original sort.
+fn sort_anchors_exact(anchors: &mut Vec<Anchor>) {
+    let (mut mqc, mut mqp, mut mrc, mut mrp, mut mrph, mut mqph) = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
+    for a in anchors.iter() {
+        mqc = mqc.max(a.query_contig);
+        mqp = mqp.max(a.query_pos);
+        mrc = mrc.max(a.ref_contig);
+        mrp = mrp.max(a.ref_pos);
+        mrph = mrph.max(a.ref_phase as u32);
+        mqph = mqph.max(a.query_phase as u32);
+    }
+    let (bqc, bqp, brc, brp, brph, bqph) =
+        (bits_needed(mqc), bits_needed(mqp), bits_needed(mrc), bits_needed(mrp), bits_needed(mrph), bits_needed(mqph));
+    let s_qph = 1u32;
+    let s_rph = s_qph + bqph;
+    let s_rp = s_rph + brph;
+    let s_rc = s_rp + brp;
+    let s_qp = s_rc + brc;
+    let s_qc = s_qp + bqp;
+    let total = s_qc + bqc;
+    let mask = |b: u32| -> u128 { if b == 0 { 0 } else { (1u128 << b) - 1 } };
+    let pack = |a: &Anchor| -> u128 {
+        (a.reverse_match as u128)
+            | ((a.query_phase as u128) << s_qph)
+            | ((a.ref_phase as u128) << s_rph)
+            | ((a.ref_pos as u128) << s_rp)
+            | ((a.ref_contig as u128) << s_rc)
+            | ((a.query_pos as u128) << s_qp)
+            | ((a.query_contig as u128) << s_qc)
+    };
+    let unpack = |k: u128, a: &mut Anchor| {
+        a.reverse_match = (k & 1) == 1;
+        a.query_phase = ((k >> s_qph) & mask(bqph)) as u8;
+        a.ref_phase = ((k >> s_rph) & mask(brph)) as u8;
+        a.ref_pos = ((k >> s_rp) & mask(brp)) as u32;
+        a.ref_contig = ((k >> s_rc) & mask(brc)) as u32;
+        a.query_pos = ((k >> s_qp) & mask(bqp)) as u32;
+        a.query_contig = ((k >> s_qc) & mask(bqc)) as u32;
+    };
+    if total <= 64 {
+        let mut keys: Vec<u64> = anchors.iter().map(|a| pack(a) as u64).collect();
+        radix_sort_u64(&mut keys, total);
+        for (a, k) in anchors.iter_mut().zip(keys.into_iter()) {
+            unpack(k as u128, a);
+        }
+    } else if total <= 128 {
+        let mut keys: Vec<u128> = anchors.iter().map(|a| pack(a)).collect();
+        radix_sort_u128(&mut keys, total);
+        for (a, k) in anchors.iter_mut().zip(keys.into_iter()) {
+            unpack(k, a);
+        }
+    } else {
+        anchors.sort_unstable();
+    }
+}
+
+/// LSD radix sort of u64 keys on their low `bits` bits (the rest are zero), 8 bits per pass;
+/// passes where every key has the same digit are skipped.
+
+/// LSD radix sort of u32 values, 8 bits per pass, skipping passes where all values share the digit.
+/// Same result as sort_unstable (integers have a unique sorted order). (MetaRef patch.)
+fn radix_sort_u32(v: &mut Vec<u32>) {
+    let n = v.len();
+    if n < 64 {
+        v.sort_unstable();
+        return;
+    }
+    let mut tmp = vec![0u32; n];
+    let mut src_is_v = true;
+    for p in 0..4u32 {
+        let shift = p * 8;
+        let (src, dst): (&mut [u32], &mut [u32]) = if src_is_v { (&mut v[..], &mut tmp[..]) } else { (&mut tmp[..], &mut v[..]) };
+        let mut counts = [0usize; 256];
+        for &x in src.iter() {
+            counts[((x >> shift) & 0xff) as usize] += 1;
+        }
+        if counts.iter().any(|&c| c == n) {
+            continue;
+        }
+        let mut sum = 0;
+        for c in counts.iter_mut() {
+            let t = *c;
+            *c = sum;
+            sum += t;
+        }
+        for &x in src.iter() {
+            let d = ((x >> shift) & 0xff) as usize;
+            dst[counts[d]] = x;
+            counts[d] += 1;
+        }
+        src_is_v = !src_is_v;
+    }
+    if !src_is_v {
+        v.copy_from_slice(&tmp);
+    }
+}
+
+
+/// LSD radix sort of u128 keys on their low `bits` bits, 8 bits per pass, constant digits skipped.
+/// Same result as sort_unstable. (MetaRef patch.)
+fn radix_sort_u128(keys: &mut Vec<u128>, bits: u32) {
+    let n = keys.len();
+    if n < 64 {
+        keys.sort_unstable();
+        return;
+    }
+    let mut tmp = vec![0u128; n];
+    let passes = (bits + 7) / 8;
+    let mut src_is_keys = true;
+    for p in 0..passes {
+        let shift = p * 8;
+        let (src, dst): (&mut [u128], &mut [u128]) = if src_is_keys { (&mut keys[..], &mut tmp[..]) } else { (&mut tmp[..], &mut keys[..]) };
+        let mut counts = [0usize; 256];
+        for &k in src.iter() {
+            counts[((k >> shift) & 0xff) as usize] += 1;
+        }
+        if counts.iter().any(|&c| c == n) {
+            continue;
+        }
+        let mut sum = 0;
+        for c in counts.iter_mut() {
+            let v = *c;
+            *c = sum;
+            sum += v;
+        }
+        for &k in src.iter() {
+            let d = ((k >> shift) & 0xff) as usize;
+            dst[counts[d]] = k;
+            counts[d] += 1;
+        }
+        src_is_keys = !src_is_keys;
+    }
+    if !src_is_keys {
+        keys.copy_from_slice(&tmp);
+    }
+}
+
+fn radix_sort_u64(keys: &mut Vec<u64>, bits: u32) {
+    let n = keys.len();
+    if n < 2 {
+        return;
+    }
+    let mut tmp = vec![0u64; n];
+    let passes = (bits + 7) / 8;
+    let mut src_is_keys = true;
+    for p in 0..passes {
+        let shift = p * 8;
+        let (src, dst): (&mut [u64], &mut [u64]) = if src_is_keys { (&mut keys[..], &mut tmp[..]) } else { (&mut tmp[..], &mut keys[..]) };
+        let mut counts = [0usize; 256];
+        for &k in src.iter() {
+            counts[((k >> shift) & 0xff) as usize] += 1;
+        }
+        if counts.iter().any(|&c| c == n) {
+            continue;
+        }
+        let mut sum = 0;
+        for c in counts.iter_mut() {
+            let v = *c;
+            *c = sum;
+            sum += v;
+        }
+        for &k in src.iter() {
+            let d = ((k >> shift) & 0xff) as usize;
+            dst[counts[d]] = k;
+            counts[d] += 1;
+        }
+        src_is_keys = !src_is_keys;
+    }
+    if !src_is_keys {
+        keys.copy_from_slice(&tmp);
+    }
+}
+
+
+/// The chunking loop of get_anchors with each chunk copied out of the sorted anchors as one slice
+/// instead of one push per anchor (MetaRef patch). Same boundaries (including the empty chunks the
+/// loop emits when an anchor lies more than one fragment past the current end point), same
+/// lengths and same seeds-in-block. The original loop drops anchors (and can spin in its final
+/// block) only when the contig being closed has no recorded query positions; every anchor's contig
+/// always has some, but if not, None is returned and the caller runs the original loop.
+fn chunk_anchors_fast(anchors: &[Anchor], qpa: &[Vec<GnPosition>], fragment_length: usize)
+    -> Option<(Vec<Vec<Anchor>>, Vec<u32>, Vec<Vec<GnPosition>>)> {
+    if anchors.is_empty() {
+        return None;
+    }
+    for a in anchors.iter() {
+        if qpa[a.query_contig as usize].is_empty() {
+            return None;
+        }
+    }
+    let fl = fragment_length as u32;
+    let mut lengths = vec![];
+    let mut chunks: Vec<Vec<Anchor>> = vec![];
+    let mut block_seeds: Vec<Vec<GnPosition>> = vec![];
+    let mut last_query_contig = anchors[0].query_contig;
+    let mut curr_end_point = anchors[0].query_pos + fl;
+    let mut running_counter = 0usize;
+    let mut chunk_start = 0usize;
+    for (idx, anchor) in anchors.iter().enumerate() {
+        if last_query_contig != anchor.query_contig || anchor.query_pos > curr_end_point {
+            let qp_list = &qpa[last_query_contig as usize];
+            let mut seed_pos_in_block = Vec::with_capacity(block_seeds.last().map_or(0, |v: &Vec<GnPosition>| v.len()));
+            while running_counter < qp_list.len() && qp_list[running_counter] <= curr_end_point {
+                seed_pos_in_block.push(qp_list[running_counter]);
+                running_counter += 1;
+            }
+            block_seeds.push(seed_pos_in_block);
+            curr_end_point += fl;
+            chunks.push(anchors[chunk_start..idx].to_vec());
+            chunk_start = idx;
+            lengths.push(fl);
+            if last_query_contig != anchor.query_contig {
+                curr_end_point = anchor.query_pos + fl;
+                running_counter = 0;
+            }
+        }
+        last_query_contig = anchor.query_contig;
+    }
+    if chunk_start < anchors.len() {
+        let curr = &anchors[chunk_start..];
+        let last = &curr[curr.len() - 1];
+        let qp_list = &qpa[last_query_contig as usize];
+        let mut seed_pos_in_block = vec![];
+        while running_counter < qp_list.len()
+            && (qp_list[running_counter] <= last.query_pos || last_query_contig != last.query_contig) {
+            seed_pos_in_block.push(qp_list[running_counter]);
+            running_counter += 1;
+        }
+        lengths.push(last.query_pos - curr[0].query_pos);
+        chunks.push(curr.to_vec());
+        block_seeds.push(seed_pos_in_block);
+    }
+    Some((chunks, lengths, block_seeds))
+}
+
 fn get_anchors(
     ref_sketch: &Sketch,
     query_sketch: &Sketch,
+    flats: Option<(&FlatSeeds, &FlatSeeds)>,
     map_params: &MapParams,
 ) -> (AnchorChunks, bool) {
     let k = map_params.k;
-    let kmer_seeds_ref;
-    let kmer_seeds_query;
     let mut query_positions_all;
     let switched;
     if ref_sketch.contig_lengths.is_empty() || query_sketch.contig_lengths.is_empty(){
@@ -635,21 +955,161 @@ fn get_anchors(
     }
     if switch_qr(mean_ctg_len_r,mean_ctg_len_q, query_length_markers_proxy, ref_length_markers_proxy, &query_sketch.file_name, &ref_sketch.file_name){
         switched = true;
-
-        kmer_seeds_ref = query_sketch.kmer_seeds_k.as_ref().unwrap();
-        kmer_seeds_query = ref_sketch.kmer_seeds_k.as_ref().unwrap();
         query_positions_all = vec![vec![]; ref_sketch.contigs.len()];
     } else {
         switched = false;
-
-        kmer_seeds_ref = ref_sketch.kmer_seeds_k.as_ref().unwrap();
-        kmer_seeds_query = query_sketch.kmer_seeds_k.as_ref().unwrap();
         query_positions_all = vec![vec![]; query_sketch.contigs.len()];
     }
-    //    let kmer_seeds_ref = &ref_sketch.kmer_seeds_k[k];
-    //    let kmer_seeds_query = &query_sketch.kmer_seeds_k[k];
     let mut anchors = vec![];
     let mut query_kmers_with_hits = 0;
+    let mut presorted = false;
+    let n_kmers_ref;
+    let n_kmers_query;
+    if let Some((ref_flat, query_flat)) = flats {
+        // Effective ref/query after switch_qr, exactly as the hash-map branch below picks them.
+        let (fr, fq) = if switched { (query_flat, ref_flat) } else { (ref_flat, query_flat) };
+        n_kmers_ref = fr.kmers.len();
+        n_kmers_query = fq.kmers.len();
+        // Same three cases per query k-mer as the hash-map loop below (too repetitive in the query:
+        // skip; absent from the ref: positions only; present: skip if too repetitive in the ref,
+        // else positions + anchors), decided once per k-mer by merging the two sorted k-mer lists.
+        // Then the query's seeds are walked in (contig, position) order, so positions and anchors
+        // come out already in the order the original sort puts them in: positions sorted per contig,
+        // anchors sorted by (query_contig, query_pos); anchors sharing a query position (one k-mer
+        // occurrence matching several ref positions) are put in full Ord order below.
+        const SKIP: u64 = u64::MAX;
+        const NOHIT: u64 = u64::MAX - 1;
+        // matched[t]: the decision for the seed at position-order index t (written in k-mer order):
+        // SKIP, NOHIT, or the hit's ref position range packed as (start << 32) | count, so the walk
+        // below reads the ref positions directly without going back through the k-mer index.
+        let mut matched = vec![NOHIT; fq.po_positions.len()];
+        // Two-pointer merge of the sorted k-mer lists; for each query k-mer the same decision as
+        // before (SKIP if too repetitive in the query; else hit/SKIP/NOHIT by the ref lookup).
+        let band_u = map_params.index_chain_band;
+        let (qk, rk) = (&fq.kmers, &fr.kmers);
+        let (nq, nr) = (qk.len(), rk.len());
+        let (mut qi, mut j) = (0usize, 0usize);
+        while qi < nq {
+            let a = qk[qi];
+            let b = if j < nr { rk[j] } else { SeedBits::MAX };
+            let j_valid = j < nr;
+            let adv_q = !j_valid || a <= b;
+            let adv_r = j_valid && a >= b;
+            if adv_q {
+                let (e0, e1) = (fq.offsets[qi] as usize, fq.offsets[qi + 1] as usize);
+                let m = if e1 - e0 > band_u {
+                    SKIP
+                } else if j_valid && a == b {
+                    let n_r = (fr.offsets[j + 1] - fr.offsets[j]) as usize;
+                    if n_r > band_u {
+                        SKIP
+                    } else {
+                        query_kmers_with_hits += 1;
+                        ((fr.offsets[j] as u64) << 32) | (n_r as u64)
+                    }
+                } else {
+                    NOHIT
+                };
+                if m != NOHIT {
+                    for e in e0..e1 {
+                        matched[fq.rank_of_entry[e] as usize] = m;
+                    }
+                }
+            }
+            qi += adv_q as usize;
+            j += adv_r as usize;
+        }
+        anchors.reserve(fq.positions.len());
+        let mut group_start = 0usize;
+        let mut needs_group_sort = false;
+        let mut last_key: (u32, u32) = (u32::MAX, u32::MAX);
+        // pre-size the per-contig position lists (upper bound: the contig's seed count)
+        {
+            let mut t0 = 0;
+            while t0 < fq.po_positions.len() {
+                let c = fq.po_positions[t0].contig_index;
+                let mut t1 = t0;
+                while t1 < fq.po_positions.len() && fq.po_positions[t1].contig_index == c {
+                    t1 += 1;
+                }
+                query_positions_all[c as usize].reserve(t1 - t0);
+                t0 = t1;
+            }
+        }
+        const PF: usize = 16;
+        for (t, qpos) in fq.po_positions.iter().enumerate() {
+            #[cfg(target_arch = "x86_64")]
+            {
+                if t + PF < matched.len() {
+                    let mf = matched[t + PF];
+                    if mf < NOHIT {
+                        // SAFETY: start indexes into fr.positions (a valid hit range); prefetch is a hint.
+                        unsafe {
+                            std::arch::x86_64::_mm_prefetch(
+                                fr.positions.as_ptr().add((mf >> 32) as usize) as *const i8,
+                                std::arch::x86_64::_MM_HINT_T0,
+                            );
+                        }
+                    }
+                }
+            }
+            let m = matched[t];
+            if m == SKIP {
+                continue;
+            }
+            query_positions_all[qpos.contig_index as usize].push(qpos.pos);
+            if m != NOHIT {
+                let key = (qpos.contig_index, qpos.pos);
+                if key != last_key {
+                    if anchors.len() - group_start > 1 {
+                        needs_group_sort = true;
+                    }
+                    group_start = anchors.len();
+                    last_key = key;
+                }
+                let start = (m >> 32) as usize;
+                let count = (m & 0xffff_ffff) as usize;
+                for rpos in &fr.positions[start..start + count] {
+                    anchors.push(Anchor::new(
+                        &(rpos.pos, rpos.contig_index),
+                        &(qpos.pos, qpos.contig_index),
+                        rpos.phase,
+                        qpos.phase,
+                        rpos.canonical != qpos.canonical,
+                    ));
+                }
+            }
+        }
+        if anchors.len() - group_start > 1 {
+            needs_group_sort = true;
+        }
+        if needs_group_sort {
+            let mut a = 0;
+            while a < anchors.len() {
+                let mut b = a + 1;
+                while b < anchors.len() && anchors[b].query_contig == anchors[a].query_contig
+                    && anchors[b].query_pos == anchors[a].query_pos {
+                    b += 1;
+                }
+                if b - a > 1 {
+                    anchors[a..b].sort_unstable();
+                }
+                a = b;
+            }
+        }
+        presorted = true;
+    } else {
+    let kmer_seeds_ref;
+    let kmer_seeds_query;
+    if switched {
+        kmer_seeds_ref = query_sketch.kmer_seeds_k.as_ref().unwrap();
+        kmer_seeds_query = ref_sketch.kmer_seeds_k.as_ref().unwrap();
+    } else {
+        kmer_seeds_ref = ref_sketch.kmer_seeds_k.as_ref().unwrap();
+        kmer_seeds_query = query_sketch.kmer_seeds_k.as_ref().unwrap();
+    }
+    n_kmers_ref = kmer_seeds_ref.len();
+    n_kmers_query = kmer_seeds_query.len();
     for (canon_kmer, query_pos) in kmer_seeds_query.iter() {
         if query_pos.len() > map_params.index_chain_band{
             continue;
@@ -685,6 +1145,7 @@ fn get_anchors(
             }
         }
     }
+    }
     if anchors.is_empty() {
         debug!(
             "no anchors found for {}, {}",
@@ -692,23 +1153,36 @@ fn get_anchors(
         );
         return (AnchorChunks::default(), true);
     }
-    anchors.sort_unstable();
-    for query_position_vec in query_positions_all.iter_mut() {
-        query_position_vec.sort_unstable();
+    if !presorted {
+        sort_anchors_exact(&mut anchors);
+        for query_position_vec in query_positions_all.iter_mut() {
+            radix_sort_u32(query_position_vec);
+        }
     }
     debug!(
         "Ref seeds len {}, Query seeds len {}, Anchors {}, Seeds hit query {}, Est {}, Ref_file {}, Query_file {}",
-        kmer_seeds_ref.len(),
-        kmer_seeds_query.len(),
+        n_kmers_ref,
+        n_kmers_query,
         anchors.len(),
         query_kmers_with_hits,
         f64::powf(
-            (query_kmers_with_hits as f64) / (kmer_seeds_query.len() as f64),
+            (query_kmers_with_hits as f64) / (n_kmers_query as f64),
             1. / (k as f64)
         ),
         ref_sketch.file_name,
         query_sketch.file_name,
     );
+    if let Some((chunks, lengths, block_seeds)) =
+        chunk_anchors_fast(&anchors, &query_positions_all, map_params.fragment_length) {
+        return (
+            AnchorChunks {
+                chunks,
+                lengths,
+                seeds_in_chunk: block_seeds,
+            },
+            switched,
+        );
+    }
     let mut lengths = vec![];
     let mut chunks = vec![];
     let mut curr_anchor_chunk = vec![];
@@ -724,7 +1198,7 @@ fn get_anchors(
                 continue;
             }
             let mut _num_seeds_in_block = 0;
-            let mut seed_pos_in_block = vec![];
+            let mut seed_pos_in_block = Vec::with_capacity(block_seeds.last().map_or(0, |v: &Vec<GnPosition>| v.len()));
             let mut first_iter = true;
             loop {
                 if running_counter >= query_positions_all[last_query_contig as usize].len() {
@@ -754,8 +1228,9 @@ fn get_anchors(
             }
             block_seeds.push(seed_pos_in_block);
             curr_end_point += map_params.fragment_length as u32;
+            let prev_len = curr_anchor_chunk.len();
             chunks.push(mem::take(&mut curr_anchor_chunk));
-            curr_anchor_chunk = vec![];
+            curr_anchor_chunk = Vec::with_capacity(prev_len);
             lengths.push(map_params.fragment_length as u32);
             if last_query_contig != anchor.query_contig {
                 curr_end_point = anchor.query_pos + map_params.fragment_length as u32;
@@ -809,16 +1284,352 @@ fn get_anchors(
     )
 }
 
+
+#[derive(Default)]
+struct DpScratch {
+    q: Vec<i32>,
+    r: Vec<i32>,
+    rc: Vec<u32>,
+    tag: Vec<u32>,
+    sc: Vec<i32>,
+    ns: Vec<i32>,
+}
+
+/// Integer, branch-free form of the chaining DP of chain_anchors_ani (MetaRef patch). Returns false
+/// without touching anything when the chunk does not meet the conditions under which it is provably
+/// identical, and the caller then runs the original loop.
+///
+/// Why it is the same computation:
+/// - Candidates. The original scans j = i-1, i-2, ... skipping other-ref-contig anchors without
+///   testing its break, and breaks at the first same-ref-contig j with
+///   (q_i - q_j > past_chain_length || i - j > band). With one query contig and query_pos
+///   non-decreasing in the chunk (checked), that predicate is monotone in j, so the anchors it
+///   evaluates are exactly the same-ref-contig ones in [lo, i).
+/// - Scores. score_anchors converts u32 positions to f64 and only adds, subtracts, takes abs and
+///   compares, so with an integral anchor_score / max_gap_length (checked) every new_score is an
+///   integer below 2^53 and i32 arithmetic gives the same numbers (positions < 2^31 and
+///   anchor_score * chunk length < 2^30 are checked, so nothing that can be selected overflows).
+/// - Selection. `new_score > best_score` scanning j downwards from best_score = 0 keeps the
+///   maximum valid score if it is > 0, ties going to the first one seen, i.e. the largest j.
+/// The union-find calls are made in the same order with the same arguments.
+
+/// AVX2 form of the candidate loop in chain_dp_int: the same wrapping i32 arithmetic and the same
+/// validity conditions, eight candidates per instruction, then the same selection (maximum if > 0,
+/// ties to the largest index). Returns (best, k of the chosen candidate or usize::MAX).
+/// Slices start at `lo` and must hold at least w + 8 entries (padding). (MetaRef patch.)
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dp_window_avx2(cqi: i32, cri: i32, crc: u32, ctag: u32, sign: i32, qs: &[i32], rs: &[i32], rcs: &[u32],
+                         tags: &[u32], scs: &[i32], w: usize, a_int: i32, g_int: i32, lin_int: i32) -> (i32, usize) {
+    use std::arch::x86_64::*;
+    let v_cq = _mm256_set1_epi32(cqi);
+    let v_cr = _mm256_set1_epi32(cri);
+    let v_crc = _mm256_set1_epi32(crc as i32);
+    let v_ctag = _mm256_set1_epi32(ctag as i32);
+    let v_sign = _mm256_set1_epi32(sign);
+    let v_a = _mm256_set1_epi32(a_int);
+    let v_g = _mm256_set1_epi32(g_int);
+    let v_lin = _mm256_set1_epi32(lin_int);
+    let v_zero = _mm256_setzero_si256();
+    let v_ones = _mm256_set1_epi32(-1);
+    let v_min = _mm256_set1_epi32(i32::MIN);
+    let lane = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    let v_w = _mm256_set1_epi32(w as i32);
+    let mut out = [i32::MIN; 32];
+    let blocks = (w + 7) / 8;
+    let mut v_max = v_min;
+    for b in 0..blocks {
+        let o = b * 8;
+        let q = _mm256_loadu_si256(qs.as_ptr().add(o) as *const __m256i);
+        let r = _mm256_loadu_si256(rs.as_ptr().add(o) as *const __m256i);
+        let rc = _mm256_loadu_si256(rcs.as_ptr().add(o) as *const __m256i);
+        let tg = _mm256_loadu_si256(tags.as_ptr().add(o) as *const __m256i);
+        let sc = _mm256_loadu_si256(scs.as_ptr().add(o) as *const __m256i);
+        let dq = _mm256_sub_epi32(v_cq, q);
+        let dr = _mm256_mullo_epi32(v_sign, _mm256_sub_epi32(v_cr, r));
+        let gap = _mm256_abs_epi32(_mm256_sub_epi32(dr, dq));
+        let mut valid = _mm256_and_si256(_mm256_cmpeq_epi32(rc, v_crc), _mm256_cmpeq_epi32(tg, v_ctag));
+        valid = _mm256_andnot_si256(_mm256_cmpeq_epi32(r, v_cr), valid);
+        valid = _mm256_andnot_si256(_mm256_cmpeq_epi32(q, v_cq), valid);
+        valid = _mm256_andnot_si256(_mm256_cmpgt_epi32(dq, v_lin), valid);
+        valid = _mm256_andnot_si256(_mm256_cmpgt_epi32(dr, v_lin), valid);
+        valid = _mm256_and_si256(_mm256_cmpgt_epi32(dr, v_zero), valid);
+        valid = _mm256_andnot_si256(_mm256_cmpgt_epi32(gap, v_g), valid);
+        // only k < w are candidates
+        let idx = _mm256_add_epi32(lane, _mm256_set1_epi32(o as i32));
+        valid = _mm256_and_si256(_mm256_cmpgt_epi32(v_w, idx), valid);
+        let v = _mm256_add_epi32(_mm256_sub_epi32(v_a, gap), sc);
+        let ns = _mm256_blendv_epi8(v_min, v, valid);
+        let _ = v_ones;
+        v_max = _mm256_max_epi32(v_max, ns);
+        _mm256_storeu_si256(out.as_mut_ptr().add(o) as *mut __m256i, ns);
+    }
+    // horizontal max
+    let hi = _mm256_extracti128_si256(v_max, 1);
+    let lo4 = _mm256_castsi256_si128(v_max);
+    let m4 = _mm_max_epi32(hi, lo4);
+    let m2 = _mm_max_epi32(m4, _mm_shuffle_epi32(m4, 0b01_00_11_10));
+    let m1 = _mm_max_epi32(m2, _mm_shuffle_epi32(m2, 0b10_11_00_01));
+    let m = _mm_cvtsi128_si32(m1);
+    if m > 0 {
+        let mut k = w;
+        while k > 0 {
+            k -= 1;
+            if out[k] == m {
+                return (m, k);
+            }
+        }
+    }
+    (0, usize::MAX)
+}
+
+
+/// The per-anchor loop of chain_dp_int for a whole chunk, compiled with AVX2 so the 8-wide
+/// candidate window is inlined. Same arithmetic and selection as the scalar loop (see there and
+/// dp_window_avx2); the winning index is found with a compare/movemask on the stored score vectors
+/// (highest lane holding the maximum = largest j). (MetaRef patch.)
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dp_chunk_avx2(anchor_chunk: &[Anchor], s: &mut DpScratch, past_chain_length: u32, band: usize, a_int: i32,
+                        g_int: i32, lin_int: i32, pointer_vec: &mut Vec<usize>, score_vec: &mut Vec<f64>,
+                        chain_part: &mut ChainPart) {
+    use std::arch::x86_64::*;
+    let n = anchor_chunk.len();
+    let v_a = _mm256_set1_epi32(a_int);
+    let v_g = _mm256_set1_epi32(g_int);
+    let v_lin = _mm256_set1_epi32(lin_int);
+    let v_zero = _mm256_setzero_si256();
+    let v_min = _mm256_set1_epi32(i32::MIN);
+    let lane = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    let q_ptr = s.q.as_ptr();
+    let r_ptr = s.r.as_ptr();
+    let rc_ptr = s.rc.as_ptr();
+    let tag_ptr = s.tag.as_ptr();
+    // past_chain_length as a lane condition: with one query contig sorted by query_pos, the original
+    // window [lo, i) is exactly the j in [i - band, i) with q_i - q_j <= past_chain_length (monotone).
+    let v_pcl = _mm256_set1_epi32(past_chain_length as i32);
+    let mut nsv: [__m256i; 4] = [v_min; 4];
+    for i in 0..n {
+        chain_part.push(i);
+        let lo = i.saturating_sub(band);
+        let w = i - lo;
+        let v_cq = _mm256_set1_epi32(*q_ptr.add(i));
+        let v_cr = _mm256_set1_epi32(*r_ptr.add(i));
+        let v_crc = _mm256_set1_epi32(*rc_ptr.add(i) as i32);
+        let v_ctag = _mm256_set1_epi32(*tag_ptr.add(i) as i32);
+        let v_sign = _mm256_set1_epi32(if anchor_chunk[i].reverse_match { -1 } else { 1 });
+        let v_w = _mm256_set1_epi32(w as i32);
+        let blocks = (w + 7) / 8;
+        let mut v_max = v_min;
+        let sc_ptr = s.sc.as_ptr();
+        for b in 0..blocks {
+            let o = lo + b * 8;
+            let q = _mm256_loadu_si256(q_ptr.add(o) as *const __m256i);
+            let r = _mm256_loadu_si256(r_ptr.add(o) as *const __m256i);
+            let rc = _mm256_loadu_si256(rc_ptr.add(o) as *const __m256i);
+            let tg = _mm256_loadu_si256(tag_ptr.add(o) as *const __m256i);
+            let sc = _mm256_loadu_si256(sc_ptr.add(o) as *const __m256i);
+            let dq = _mm256_sub_epi32(v_cq, q);
+            let dr = _mm256_mullo_epi32(v_sign, _mm256_sub_epi32(v_cr, r));
+            let gap = _mm256_abs_epi32(_mm256_sub_epi32(dr, dq));
+            let mut valid = _mm256_and_si256(_mm256_cmpeq_epi32(rc, v_crc), _mm256_cmpeq_epi32(tg, v_ctag));
+            valid = _mm256_andnot_si256(_mm256_cmpeq_epi32(r, v_cr), valid);
+            valid = _mm256_andnot_si256(_mm256_cmpeq_epi32(q, v_cq), valid);
+            valid = _mm256_andnot_si256(_mm256_cmpgt_epi32(dq, v_lin), valid);
+            valid = _mm256_andnot_si256(_mm256_cmpgt_epi32(dq, v_pcl), valid);
+            valid = _mm256_andnot_si256(_mm256_cmpgt_epi32(dr, v_lin), valid);
+            valid = _mm256_and_si256(_mm256_cmpgt_epi32(dr, v_zero), valid);
+            valid = _mm256_andnot_si256(_mm256_cmpgt_epi32(gap, v_g), valid);
+            let idx = _mm256_add_epi32(lane, _mm256_set1_epi32((b * 8) as i32));
+            valid = _mm256_and_si256(_mm256_cmpgt_epi32(v_w, idx), valid);
+            let v = _mm256_add_epi32(_mm256_sub_epi32(v_a, gap), sc);
+            let ns = _mm256_blendv_epi8(v_min, v, valid);
+            v_max = _mm256_max_epi32(v_max, ns);
+            nsv[b] = ns;
+        }
+        let hi = _mm256_extracti128_si256(v_max, 1);
+        let m4 = _mm_max_epi32(hi, _mm256_castsi256_si128(v_max));
+        let m2 = _mm_max_epi32(m4, _mm_shuffle_epi32(m4, 0b01_00_11_10));
+        let m1 = _mm_max_epi32(m2, _mm_shuffle_epi32(m2, 0b10_11_00_01));
+        let m = _mm_cvtsi128_si32(m1);
+        let mut best = 0i32;
+        let mut best_prev_index = i;
+        if m > 0 {
+            let v_m = _mm256_set1_epi32(m);
+            let mut b = blocks;
+            while b > 0 {
+                b -= 1;
+                let mask = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(nsv[b], v_m))) as u32;
+                if mask != 0 {
+                    let lane_k = 31 - mask.leading_zeros();
+                    best = m;
+                    best_prev_index = lo + b * 8 + lane_k as usize;
+                    break;
+                }
+            }
+        }
+        *s.sc.as_mut_ptr().add(i) = best;
+        score_vec[i] = best as f64;
+        pointer_vec[i] = best_prev_index;
+        if best_prev_index != i {
+            chain_part.union(i, best_prev_index);
+        }
+    }
+}
+
+fn chain_dp_int(
+    anchor_chunk: &[Anchor],
+    map_params: &MapParams,
+    past_chain_length: u32,
+    pointer_vec: &mut Vec<usize>,
+    score_vec: &mut Vec<f64>,
+    chain_part: &mut ChainPart,
+    s: &mut DpScratch,
+) -> bool {
+    let n = anchor_chunk.len();
+    let a_f = map_params.anchor_score;
+    let g_f = map_params.max_gap_length;
+    let lin_f = D_MAX_LIN_LENGTH;
+    if !(a_f.fract() == 0.0 && g_f.fract() == 0.0 && lin_f.fract() == 0.0
+        && a_f.abs() < 1e6 && g_f >= 0.0 && g_f < 1e9 && lin_f >= 0.0 && lin_f < 1e9) {
+        return false;
+    }
+    if (a_f.abs() as u64) * (n as u64 + 1) >= (1u64 << 30) || past_chain_length >= (1u32 << 31) {
+        return false;
+    }
+    if n == 0 {
+        return true;
+    }
+    let qc0 = anchor_chunk[0].query_contig;
+    let mut prev_q = 0u32;
+    for a in anchor_chunk.iter() {
+        if a.query_contig != qc0 || a.query_pos < prev_q || a.query_pos >= (1u32 << 31) || a.ref_pos >= (1u32 << 31) {
+            return false;
+        }
+        prev_q = a.query_pos;
+    }
+    let a_int = a_f as i32;
+    let g_int = g_f as i32;
+    let lin_int = lin_f as i32;
+    let band = map_params.index_chain_band;
+
+    s.q.clear(); s.r.clear(); s.rc.clear(); s.tag.clear(); s.sc.clear();
+    for a in anchor_chunk.iter() {
+        s.q.push(a.query_pos as i32);
+        s.r.push(a.ref_pos as i32);
+        s.rc.push(a.ref_contig);
+        s.tag.push(((a.ref_phase as u32) << 16) | ((a.query_phase as u32) << 8) | (a.reverse_match as u32));
+    }
+    s.sc.resize(n, 0);
+    // 8 padding entries so an 8-wide load starting anywhere in [0, n) stays in bounds; their
+    // values never matter, lanes at or past i are masked out by index.
+    for _ in 0..8 {
+        s.q.push(0); s.r.push(0); s.rc.push(u32::MAX); s.tag.push(u32::MAX); s.sc.push(0);
+    }
+    if s.ns.len() < band + 1 {
+        s.ns.resize(band + 1, i32::MIN);
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if band <= 32 && std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 checked at runtime; scratch arrays padded by 8 past n.
+            unsafe {
+                dp_chunk_avx2(anchor_chunk, s, past_chain_length, band, a_int, g_int, lin_int,
+                              pointer_vec, score_vec, chain_part);
+            }
+            return true;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = false;
+
+    let mut lo_q = 0usize;
+    for i in 0..n {
+        chain_part.push(i);
+        let cq = anchor_chunk[i].query_pos;
+        while lo_q < i && cq - anchor_chunk[lo_q].query_pos > past_chain_length {
+            lo_q += 1;
+        }
+        let lo = usize::max(lo_q, i.saturating_sub(band));
+        let w = i - lo;
+        let (cqi, cri, crc, ctag) = (s.q[i], s.r[i], s.rc[i], s.tag[i]);
+        let sign: i32 = if anchor_chunk[i].reverse_match { -1 } else { 1 };
+        #[cfg(target_arch = "x86_64")]
+        {
+            if use_avx2 {
+                // SAFETY: AVX2 availability checked at runtime; the arrays carry 8 padding entries
+                // past n, so the 8-wide loads from lo never read out of bounds.
+                let (best, best_k) = unsafe {
+                    dp_window_avx2(cqi, cri, crc, ctag, sign, &s.q[lo..], &s.r[lo..], &s.rc[lo..], &s.tag[lo..],
+                                   &s.sc[lo..], w, a_int, g_int, lin_int)
+                };
+                let best_prev_index = if best_k == usize::MAX { i } else { lo + best_k };
+                s.sc[i] = best;
+                score_vec[i] = best as f64;
+                pointer_vec[i] = best_prev_index;
+                if best_prev_index != i {
+                    chain_part.union(i, best_prev_index);
+                }
+                continue;
+            }
+        }
+        let qs = &s.q[lo..i];
+        let rs = &s.r[lo..i];
+        let rcs = &s.rc[lo..i];
+        let tags = &s.tag[lo..i];
+        let scs = &s.sc[lo..i];
+        let ns = &mut s.ns[..w];
+        for k in 0..w {
+            let dq = cqi.wrapping_sub(qs[k]);
+            let dr = sign.wrapping_mul(cri.wrapping_sub(rs[k]));
+            let gap = dr.wrapping_sub(dq).wrapping_abs();
+            let valid = (rcs[k] == crc) & (tags[k] == ctag) & (rs[k] != cri) & (qs[k] != cqi)
+                & (dq <= lin_int) & (dr <= lin_int) & (dr > 0) & (gap <= g_int);
+            let v = a_int.wrapping_sub(gap).wrapping_add(scs[k]);
+            ns[k] = if valid { v } else { i32::MIN };
+        }
+        // The original keeps the first strictly-better score scanning j downwards from 0, i.e. the
+        // maximum if it is > 0, ties to the largest j: take the max, then the last index holding it.
+        let m = ns.iter().copied().fold(i32::MIN, i32::max);
+        let mut best = 0i32;
+        let mut best_k = usize::MAX;
+        if m > 0 {
+            best = m;
+            best_k = ns.iter().rposition(|&v| v == m).unwrap();
+        }
+        let best_prev_index = if best_k == usize::MAX { i } else { lo + best_k };
+        s.sc[i] = best;
+        score_vec[i] = best as f64;
+        pointer_vec[i] = best_prev_index;
+        if best_prev_index != i {
+            chain_part.union(i, best_prev_index);
+        }
+    }
+    true
+}
+
 fn chain_anchors_ani(anchor_chunks: &AnchorChunks, map_params: &MapParams) -> Vec<ChainingResult> {
     let mut chaining_results = vec![];
 
     let num_chunks = anchor_chunks.chunks.len();
     let past_chain_length = usize::min(map_params.fragment_length / 2, map_params.bp_chain_band) as u32;
+    let mut dp_scratch = DpScratch::default();
 
     for anchor_chunk in anchor_chunks.chunks.iter() {
         let mut pointer_vec = vec![0; anchor_chunk.len()];
         let mut score_vec = vec![0.; anchor_chunk.len()];
-        let mut chain_part = partition_vec![];
+        let mut chain_part = ChainPart::with_capacity(anchor_chunk.len());
+
+        if chain_dp_int(anchor_chunk, map_params, past_chain_length, &mut pointer_vec, &mut score_vec,
+                        &mut chain_part, &mut dp_scratch) {
+            chaining_results.push(ChainingResult {
+                pointer_vec,
+                chain_part,
+                score_vec,
+                num_chunks,
+            });
+            continue;
+        }
 
         for i in 0..anchor_chunk.len() {
             chain_part.push(i);

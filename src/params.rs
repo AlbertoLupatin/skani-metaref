@@ -88,7 +88,10 @@ pub struct MapParams<'a> {
     pub median: bool,
     pub bp_chain_band: usize,
     pub min_length_cover: usize,
-    pub model: Option<&'a GBDT>
+    pub model: Option<&'a GBDT>,
+    /// MetaRef patch: whether any output prints the bootstrap CI (--ci or --detailed). When false,
+    /// the bootstrap resampling is skipped; `std` (used by the ANI regression) is still computed.
+    pub need_ci: bool,
 }
 
 #[derive(PartialEq)]

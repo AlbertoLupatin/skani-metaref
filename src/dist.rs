@@ -87,6 +87,17 @@ pub fn dist(command_params: CommandParams, mut sketch_params: SketchParams) {
         kmer_to_sketch = KmerToSketch::default();
     }
 
+    // MetaRef patch: flatten every sketch's k-mer table once (k-mer-sorted arrays) so each pair
+    // merges two sorted lists instead of probing a hash map per k-mer. The maps are dropped
+    // afterwards; nothing in this command reads them again.
+    let mut ref_sketches = ref_sketches;
+    let mut query_sketches = query_sketches;
+    let ref_flats: Vec<chain::FlatSeeds> = ref_sketches.par_iter().map(chain::FlatSeeds::from_sketch).collect();
+    let query_flats: Vec<chain::FlatSeeds> = query_sketches.par_iter().map(chain::FlatSeeds::from_sketch).collect();
+    for s in ref_sketches.iter_mut() { s.kmer_seeds_k = None; }
+    for s in query_sketches.iter_mut() { s.kmer_seeds_k = None; }
+    let ref_sketches = ref_sketches;
+    let query_sketches = query_sketches;
     info!("Generating sketch time: {}", now.elapsed().as_secs_f32());
     let now = Instant::now();
     let js = (0..query_sketches.len())
@@ -111,7 +122,7 @@ pub fn dist(command_params: CommandParams, mut sketch_params: SketchParams) {
                         &model_opt,
                     );
                     let ani_res;
-                    ani_res = chain::chain_seeds(ref_sketch, query_sketch, map_params);
+                    ani_res = chain::chain_seeds_flat(ref_sketch, query_sketch, &ref_flats[i], &query_flats[j], map_params);
                     if ani_res.ani > 0.1 {
                         let mut locked = anis.lock().unwrap();
                         locked.push(ani_res);
@@ -135,7 +146,7 @@ pub fn dist(command_params: CommandParams, mut sketch_params: SketchParams) {
                     &command_params,
                     &model_opt
                 );
-                let ani_res = chain::chain_seeds(ref_sketch, query_sketch, map_params);
+                let ani_res = chain::chain_seeds_flat(ref_sketch, query_sketch, &ref_flats[i], &query_flats[j], map_params);
                 if ani_res.ani > 0.1{
                     let mut locked = anis.lock().unwrap();
                     locked.push(ani_res);

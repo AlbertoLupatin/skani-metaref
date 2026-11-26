@@ -323,7 +323,7 @@ impl KmerEnc {
 
 pub struct ChainingResult {
     pub pointer_vec: Vec<usize>,
-    pub chain_part: PartitionVec<usize>,
+    pub chain_part: ChainPart,
     pub score_vec: Vec<f64>,
     pub num_chunks: usize,
 }
@@ -332,7 +332,7 @@ pub struct ChainingResultANI {
     pub pointer_vec: Vec<usize>,
 }
 
-#[derive(Eq, PartialEq, PartialOrd, Ord, Debug, Default)]
+#[derive(Eq, PartialEq, PartialOrd, Ord, Debug, Default, Clone, Copy)]
 pub struct Anchor {
     pub query_contig: ContigIndex,
     pub query_pos: GnPosition,
@@ -421,4 +421,130 @@ pub struct AniEstResult{
     pub num_contigs_r: u32,
     pub avg_chain_int_len: u32,
     pub total_bases_covered: u32, 
+}
+
+
+/// Drop-in for the `partitions` crate's PartitionVec<usize> as skani uses it (push, union,
+/// all_sets, len_of_set), reproducing its algorithm step for step (MetaRef patch): union = find both
+/// roots, swap their circular `link`s, then union by rank (Less: first under second; Equal: first
+/// under second and second's rank +1; Greater: second under first); find with full path
+/// compression; all_sets visits indices in order and yields each set the first time one of its
+/// members is seen, starting at its root and following `link`. Same sets, same set order, same
+/// element order -- with u32 fields instead of three Cell<usize> per element.
+#[derive(Default, Debug, Clone)]
+pub struct ChainPart {
+    parent: Vec<u32>,
+    link: Vec<u32>,
+    rank: Vec<u32>,
+}
+
+impl ChainPart {
+    pub fn with_capacity(n: usize) -> ChainPart {
+        ChainPart { parent: Vec::with_capacity(n), link: Vec::with_capacity(n), rank: Vec::with_capacity(n) }
+    }
+    #[inline]
+    pub fn push(&mut self, _value: usize) {
+        let i = self.parent.len() as u32;
+        self.parent.push(i);
+        self.link.push(i);
+        self.rank.push(0);
+    }
+    pub fn len(&self) -> usize {
+        self.parent.len()
+    }
+    #[inline]
+    fn find(&mut self, index: usize) -> usize {
+        let mut root = index;
+        while self.parent[root] as usize != root {
+            root = self.parent[root] as usize;
+        }
+        let mut cur = index;
+        while self.parent[cur] as usize != root {
+            let next = self.parent[cur] as usize;
+            self.parent[cur] = root as u32;
+            cur = next;
+        }
+        root
+    }
+    #[inline]
+    fn find_final(&self, mut index: usize) -> usize {
+        while self.parent[index] as usize != index {
+            index = self.parent[index] as usize;
+        }
+        index
+    }
+    #[inline]
+    pub fn union(&mut self, first_index: usize, second_index: usize) {
+        let i = self.find(first_index);
+        let j = self.find(second_index);
+        if i == j {
+            return;
+        }
+        let link_i = self.link[i];
+        let link_j = self.link[j];
+        self.link[i] = link_j;
+        self.link[j] = link_i;
+        match self.rank[i].cmp(&self.rank[j]) {
+            std::cmp::Ordering::Less => {
+                self.parent[i] = j as u32;
+            }
+            std::cmp::Ordering::Equal => {
+                self.parent[i] = j as u32;
+                self.rank[j] += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                self.parent[j] = i as u32;
+            }
+        }
+    }
+    pub fn len_of_set(&self, index: usize) -> usize {
+        let mut current = self.link[index] as usize;
+        let mut count = 1;
+        while current != index {
+            current = self.link[current] as usize;
+            count += 1;
+        }
+        count
+    }
+    pub fn all_sets(&self) -> ChainPartSets<'_> {
+        ChainPartSets { cp: self, done: vec![false; self.parent.len()], next_index: 0 }
+    }
+}
+
+pub struct ChainPartSets<'a> {
+    cp: &'a ChainPart,
+    done: Vec<bool>,
+    next_index: usize,
+}
+
+impl<'a> Iterator for ChainPartSets<'a> {
+    type Item = ChainPartSet<'a>;
+    fn next(&mut self) -> Option<ChainPartSet<'a>> {
+        while self.next_index < self.cp.parent.len() {
+            let index = self.next_index;
+            self.next_index += 1;
+            let root = self.cp.find_final(index);
+            if !self.done[root] {
+                self.done[root] = true;
+                return Some(ChainPartSet { cp: self.cp, current: Some(root), root });
+            }
+        }
+        None
+    }
+}
+
+pub struct ChainPartSet<'a> {
+    cp: &'a ChainPart,
+    current: Option<usize>,
+    root: usize,
+}
+
+impl<'a> Iterator for ChainPartSet<'a> {
+    type Item = (usize, usize);
+    fn next(&mut self) -> Option<(usize, usize)> {
+        let current = self.current?;
+        let next = self.cp.link[current] as usize;
+        self.current = if next == self.root { None } else { Some(next) };
+        Some((current, current))
+    }
 }
