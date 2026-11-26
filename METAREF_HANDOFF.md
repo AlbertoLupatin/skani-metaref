@@ -98,23 +98,68 @@ On the same two cores, the optimized build finished two simultaneous one-thread 
 1.550 s using 2.872 CPU-seconds. Two sequential two-thread jobs took 1.521 s and used 2.933
 CPU-seconds. Each schedule processed the same 9,728 pairs, and times are medians of four runs.
 
-Under a 100-core allocation, compare three 32-thread lanes with two 48-thread lanes. With one
-compression thread per lane, these use budgets of 99 and 98 cores respectively. The previous
-thread scaling measurements favor the three-lane split if the jobs scale independently. Core
-and NUMA placement, available RAM and shared memory bandwidth determine which split has higher
-actual queue throughput. Use `pigz -1 -p 1` to include compression in the lane budget.
+The Xeon Gold 6418H node has four NUMA nodes, each with 24 physical cores, two SMT threads per
+core and a shared 60 MiB L3. For a 100-CPU budget, first measure four independent 23-thread
+skani jobs with one compression core per job. This uses 96 physical cores. The pasted affinity
+allowed CPUs 0–191. Use masks that are available in the actual job allocation.
+
+| NUMA node | skani CPUs | Compression CPU | SMT siblings |
+| --- | --- | --- | --- |
+| 0 | 0–22 | 23 | 96–119 |
+| 1 | 24–46 | 47 | 120–143 |
+| 2 | 48–70 | 71 | 144–167 |
+| 3 | 72–94 | 95 | 168–191 |
+
+For example, on node 0:
+
+```bash
+set -o pipefail
+numactl --physcpubind=0-22 --localalloc \
+  skani dist -t 23 -s 0.01 --min-af 0 --ql "$query_list" --rl "$ref_list" |
+  taskset -c 23 pigz -1 -p 1 > block.tsv.gz
+```
+
+For smaller blocks, compare three independent lanes per socket with seven skani cores and one
+compression core each. Check free memory per node before filling all lanes with large blocks.
+Measure aggregate pairs per wall second at the same total CPU allocation.
 
 To compare the two scheduling paths with the same release binary on a real block:
 
 ```bash
 PIGZ_THREADS=1 PIGZ_LEVEL=1 CANDIDATE_REFERENCE_TILING=1 \
   scripts/bench_metaref_dist.sh /path/to/skani /path/to/skani \
-  /path/to/query.list /path/to/ref.list 32 256
+  /path/to/query.list /path/to/ref.list 23 256
 ```
 
 Record the CPU model and available instruction sets, cores per NUMA node, shared caches, and
 the job's allowed CPUs. Compare total pairs per CPU-second and per wall second at the same
 allocation.
+
+## AVX-512 chaining experiment
+
+Build the AVX2 and AVX-512 versions separately with a Rust toolchain that supports stable
+AVX-512 intrinsics:
+
+```bash
+cargo build --release --locked --target-dir target/avx2
+cargo build --release --locked --target-dir target/avx512 --features avx512-chaining
+```
+
+The AVX-512 version evaluates 16 predecessors per vector. It packs the integer score and
+candidate order into one comparison, so equal scores select the same most recent predecessor.
+It checks CPU support and score bounds at runtime and uses the existing kernels elsewhere.
+
+Both builds passed all 23 tests. A differential run matched 24,566 unrounded results bit for
+bit. Across three blocks at one and two cores on the AMD EPYC VM, median pipeline CPU time
+ranged from 6.7% lower to 5.9% higher than AVX2. Sapphire Rapids throughput remains unmeasured.
+
+Compare the two binaries on one socket before testing all four sockets together:
+
+```bash
+numactl --physcpubind=0-23 --localalloc env PIGZ_THREADS=1 PIGZ_LEVEL=1 \
+  scripts/bench_metaref_dist.sh "$PWD/target/avx2/release/skani" \
+  "$PWD/target/avx512/release/skani" "$query_list" "$ref_list" 23 256
+```
 
 ## Next steps
 

@@ -58,6 +58,7 @@ reflection = "0"
 [features]
 default = ["cli"]
 cli = ["clap"]
+avx512-chaining = []
 
 [[bin]]
 name = "skani"

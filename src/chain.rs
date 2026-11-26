@@ -1270,6 +1270,93 @@ unsafe fn dp_chunk_avx2(anchor_chunk: &[Anchor], s: &mut DpScratch, past_chain_l
     }
 }
 
+/// The same recurrence as the AVX2 kernel, with two 16-lane predecessor
+/// vectors for the default band. The low five bits of each candidate hold
+/// its rank in the window, so one signed max selects the score and the
+/// newest predecessor in a tie. The caller checks the score fits 27 bits.
+#[cfg(all(target_arch = "x86_64", feature = "avx512-chaining"))]
+#[target_feature(enable = "avx512f")]
+unsafe fn dp_chunk_avx512(
+    anchors: &[Anchor],
+    scratch: &mut DpScratch,
+    past_chain_length: u32,
+    band: usize,
+    reward: i32,
+    gap_limit: i32,
+    ref_limit: i32,
+    pointers: &mut [usize],
+    scores: &mut [f64],
+) {
+    use std::arch::x86_64::*;
+
+    let max_distance = past_chain_length.min(ref_limit as u32);
+    let query_limit = _mm512_set1_epi32(max_distance as i32);
+    let ref_limit = _mm512_set1_epi32(ref_limit);
+    let gap_limit = _mm512_set1_epi32(gap_limit);
+    let reward_vec = _mm512_set1_epi32(reward);
+    let minimum = _mm512_set1_epi32(i32::MIN);
+    let zero = _mm512_setzero_si512();
+    let ranks = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    let mut peak_score = 0;
+    let mut last_score = 0;
+
+    for i in 0..anchors.len() {
+        let mut predecessor = i;
+        let score;
+        if i > 0 && reward > 0 && last_score == peak_score
+            && adjacent_zero_gap(&anchors[i - 1], &anchors[i], max_distance)
+        {
+            predecessor = i - 1;
+            score = last_score + reward;
+        } else {
+            let start = i.saturating_sub(band);
+            let width = i - start;
+            let blocks = width.div_ceil(16);
+            let query = _mm512_set1_epi32(scratch.q[i]);
+            let reference = _mm512_set1_epi32(scratch.r[i]);
+            let contig = _mm512_set1_epi32(scratch.rc[i] as i32);
+            let tag = _mm512_set1_epi32(scratch.tag[i] as i32);
+            let mut best = minimum;
+
+            for block in 0..blocks {
+                let offset = start + block * 16;
+                let lanes = ((1u32 << (i - offset).min(16)) - 1) as u16;
+                let q = _mm512_maskz_loadu_epi32(lanes, scratch.q.as_ptr().add(offset).cast());
+                let r = _mm512_maskz_loadu_epi32(lanes, scratch.r.as_ptr().add(offset).cast());
+                let rc = _mm512_maskz_loadu_epi32(lanes, scratch.rc.as_ptr().add(offset).cast());
+                let tags = _mm512_maskz_loadu_epi32(lanes, scratch.tag.as_ptr().add(offset).cast());
+                let previous = _mm512_maskz_loadu_epi32(lanes, scratch.sc.as_ptr().add(offset).cast());
+                let dq = _mm512_sub_epi32(query, q);
+                let dr = _mm512_sub_epi32(reference, r);
+                let gap = _mm512_abs_epi32(_mm512_sub_epi32(dr, dq));
+                let valid = lanes
+                    & _mm512_cmpeq_epi32_mask(rc, contig)
+                    & _mm512_cmpeq_epi32_mask(tags, tag)
+                    & _mm512_cmpgt_epi32_mask(dq, zero)
+                    & _mm512_cmpgt_epi32_mask(dr, zero)
+                    & _mm512_cmple_epi32_mask(dq, query_limit)
+                    & _mm512_cmple_epi32_mask(dr, ref_limit)
+                    & _mm512_cmple_epi32_mask(gap, gap_limit);
+                let candidate = _mm512_add_epi32(_mm512_sub_epi32(reward_vec, gap), previous);
+                let rank = _mm512_add_epi32(ranks, _mm512_set1_epi32((block * 16) as i32));
+                let packed = _mm512_or_si512(_mm512_slli_epi32(candidate, 5), rank);
+                best = _mm512_mask_max_epi32(best, valid, best, packed);
+            }
+
+            let packed = _mm512_reduce_max_epi32(best);
+            score = (packed >> 5).max(0);
+            if score > 0 {
+                predecessor = start + (packed & 31) as usize;
+            }
+        }
+        scratch.sc[i] = score;
+        scores[i] = f64::from(score);
+        pointers[i] = predecessor;
+        last_score = score;
+        peak_score = peak_score.max(score);
+    }
+}
+
 /// Integer form of the chaining DP. Returns false
 /// without touching anything when the chunk does not meet the conditions under which it is provably
 /// identical, and the caller then runs the original loop.
@@ -1303,7 +1390,8 @@ fn chain_dp_int(
         && a_f.abs() < 1e6 && g_f >= 0.0 && g_f < 1e9 && lin_f >= 0.0 && lin_f < 1e9) {
         return false;
     }
-    if (a_f.abs() as u64) * (n as u64 + 1) >= (1u64 << 30) || past_chain_length >= (1u32 << 31) {
+    let score_bound = a_f.abs() as u64 * (n as u64 + 1);
+    if score_bound >= (1u64 << 30) || past_chain_length >= (1u32 << 31) {
         return false;
     }
     if n == 0 {
@@ -1337,6 +1425,21 @@ fn chain_dp_int(
     // values never matter, lanes at or past i are masked out by index.
     for _ in 0..8 {
         s.q.push(0); s.r.push(0); s.rc.push(u32::MAX); s.tag.push(u32::MAX); s.sc.push(0);
+    }
+    #[cfg(all(target_arch = "x86_64", feature = "avx512-chaining"))]
+    if (16..=32).contains(&band)
+        && a_int > 0
+        && score_bound < (1 << 26)
+        && g_int < (1 << 26)
+        && std::is_x86_feature_detected!("avx512f")
+    {
+        // SAFETY: AVX-512F is available, the band fits two masked vectors,
+        // and valid scores fit in a signed 27-bit field.
+        unsafe {
+            dp_chunk_avx512(anchor_chunk, s, past_chain_length, band, a_int, g_int, lin_int,
+                            pointer_vec, score_vec);
+        }
+        return true;
     }
     #[cfg(target_arch = "x86_64")]
     {
@@ -1617,7 +1720,7 @@ mod chain_tests {
                 anchors.push(Anchor::new(&(r + 7, 0), &(q, 0), 0, 0, reverse));
             }
         }
-        for band in [0, 1, 20, 64] {
+        for band in [0, 1, 15, 16, 17, 20, 31, 32, 64] {
             let params = MapParams {
                 index_chain_band: band, anchor_score: 20.0, max_gap_length: 300.0,
                 ..Default::default()
@@ -1631,6 +1734,24 @@ mod chain_tests {
                 assert_eq!(actual, expected);
             }
         }
+    }
+
+    #[test]
+    fn predecessor_ties_across_vector_blocks_select_the_latest_anchor() {
+        let mut anchors = vec![Anchor::new(&(0, 0), &(0, 0), 0, 0, false); 20];
+        anchors.push(Anchor::new(&(101, 0), &(100, 0), 0, 0, false));
+        let params = MapParams {
+            index_chain_band: 20,
+            anchor_score: 20.0,
+            max_gap_length: 300.0,
+            ..Default::default()
+        };
+        let mut pointers = vec![0; anchors.len()];
+        let mut scores = vec![0.0; anchors.len()];
+        assert!(chain_dp_int(&anchors, &params, 2500, &mut pointers, &mut scores,
+                             &mut DpScratch::default()));
+        assert_eq!(pointers[20], 19);
+        assert_eq!(scores[20], 19.0);
     }
 
     #[test]
