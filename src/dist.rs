@@ -1,4 +1,5 @@
 use crate::chain;
+use crate::indexed_seeds::{Core, IndexedSeeds};
 use crate::regression;
 use crate::file_io;
 use crate::params::*;
@@ -6,7 +7,6 @@ use crate::screen;
 use crate::types::*;
 use log::*;
 use rayon::prelude::*;
-use std::sync::Mutex;
 use std::time::Instant;
 
 pub fn dist(command_params: CommandParams, mut sketch_params: SketchParams) {
@@ -87,113 +87,61 @@ pub fn dist(command_params: CommandParams, mut sketch_params: SketchParams) {
         kmer_to_sketch = KmerToSketch::default();
     }
 
-    // MetaRef patch: flatten every sketch's k-mer table once (k-mer-sorted arrays) so each pair
-    // merges two sorted lists instead of probing a hash map per k-mer. The maps are dropped
-    // afterwards; nothing in this command reads them again.
+    let core = Core::new(&ref_sketches);
     let mut ref_sketches = ref_sketches;
     let mut query_sketches = query_sketches;
-    let ref_flats: Vec<chain::FlatSeeds> = ref_sketches.par_iter().map(chain::FlatSeeds::from_sketch).collect();
-    let query_flats: Vec<chain::FlatSeeds> = query_sketches.par_iter().map(chain::FlatSeeds::from_sketch).collect();
-    for s in ref_sketches.iter_mut() { s.kmer_seeds_k = None; }
-    for s in query_sketches.iter_mut() { s.kmer_seeds_k = None; }
+    let ref_indexes: Vec<_> = ref_sketches.par_iter_mut().map(|s| IndexedSeeds::take_from_sketch(s, &core)).collect();
+    let query_indexes: Vec<_> = query_sketches.par_iter_mut().map(|s| IndexedSeeds::take_from_sketch(s, &core)).collect();
     let ref_sketches = ref_sketches;
     let query_sketches = query_sketches;
     info!("Generating sketch time: {}", now.elapsed().as_secs_f32());
     let now = Instant::now();
-    let js = (0..query_sketches.len())
-        .into_iter()
-        .collect::<Vec<usize>>();
-    let anis: Mutex<Vec<AniEstResult>> = Mutex::new(vec![]);
-    let counter: Mutex<usize> = Mutex::new(0);
-    let first_write: Mutex<bool> = Mutex::new(true);
-    js.into_par_iter().for_each(|j| {
-        let query_sketch = &query_sketches[j];
-        if !command_params.screen {
-            let is = (0..ref_sketches.len()).into_iter().collect::<Vec<usize>>();
-            is.into_par_iter().for_each(|i| {
-                let ref_sketch = &ref_sketches[i];
-                let passed_screen =
-                    screen::check_markers_quickly(query_sketch, ref_sketch, screen_val, command_params.rescue_small);
-                if passed_screen {
-                    let map_params = chain::map_params_from_sketch(
-                        ref_sketch,
-                        sketch_params.use_aa,
-                        &command_params,
-                        &model_opt,
-                    );
-                    let ani_res;
-                    ani_res = chain::chain_seeds_flat(ref_sketch, query_sketch, &ref_flats[i], &query_flats[j], map_params);
-                    if ani_res.ani > 0.1 {
-                        let mut locked = anis.lock().unwrap();
-                        locked.push(ani_res);
-                    }
-                }
-            });
+    let compare_query = |&j: &usize| {
+        let query = &query_sketches[j];
+        let compare = |i: usize| {
+            let reference = &ref_sketches[i];
+            let params = chain::map_params_from_sketch(reference, sketch_params.use_aa, &command_params, &model_opt);
+            let hit = chain::chain_seeds_indexed(reference, query, &ref_indexes[i], &query_indexes[j], params);
+            (hit.ani > 0.1).then_some(hit)
+        };
+        if command_params.screen {
+            screen::screen_refs(screen_val, &kmer_to_sketch, query, &sketch_params,
+                                &ref_sketches, command_params.rescue_small)
+                .into_par_iter().filter_map(compare).collect::<Vec<_>>()
         } else {
-            let refs_passing_screen_table = screen::screen_refs(
-                screen_val,
-                &kmer_to_sketch,
-                query_sketch,
-                &sketch_params,
-                &ref_sketches,
-                command_params.rescue_small
-            );
-            refs_passing_screen_table.into_par_iter().for_each(|i| {
-                let ref_sketch = &ref_sketches[i];
-                let map_params = chain::map_params_from_sketch(
-                    ref_sketch,
-                    sketch_params.use_aa,
-                    &command_params,
-                    &model_opt
-                );
-                let ani_res = chain::chain_seeds_flat(ref_sketch, query_sketch, &ref_flats[i], &query_flats[j], map_params);
-                if ani_res.ani > 0.1{
-                    let mut locked = anis.lock().unwrap();
-                    locked.push(ani_res);
-                }
-            });
+            (0..ref_sketches.len()).into_par_iter().filter(|&i| {
+                screen::check_markers_quickly(query, &ref_sketches[i], screen_val, command_params.rescue_small)
+            }).filter_map(compare).collect()
         }
-        let c;
-        {
-            let mut locked = counter.lock().unwrap();
-            *locked += 1;
-            c = *locked;
-        }
-        if c % 100 == 0 && c != 0{
-            info!("{} query sequences processed.", c);
-            if c % INTERMEDIATE_WRITE_COUNT == 0 && c != 0{
-                info!("Writing results for {} query sequences.", INTERMEDIATE_WRITE_COUNT);
-                let moved_anis: Vec<AniEstResult>;
-                {
-                let mut locked = anis.lock().unwrap();
-                moved_anis = std::mem::take(&mut locked);
-                }
-                let mut fw = first_write.lock().unwrap();
-                file_io::write_query_ref_list(
-                    &moved_anis,
-                    &command_params.out_file_name,
-                    command_params.max_results,
-                    sketch_params.use_aa,
-                    command_params.est_ci,
-                    command_params.detailed_out,
-                    !*fw
-                );
-                if *fw == true{
-                    *fw = false;
-                }
+    };
+
+    // The writer ranks hits by query-contig name within each original flush
+    // interval. Visit those names in order so ranked groups can be released
+    // early, keeping equal names together even when they come from different files.
+    let mut append = false;
+    let queries: Vec<_> = (0..query_sketches.len()).collect();
+    let window = rayon::current_num_threads();
+    let mut processed = 0;
+    for block in queries.chunks(INTERMEDIATE_WRITE_COUNT) {
+        let mut order = block.to_vec();
+        order.sort_by(|&a, &b| query_sketches[a].contigs.first().cmp(&query_sketches[b].contigs.first()));
+        let mut remaining = order.as_slice();
+        while !remaining.is_empty() {
+            let mut end = window.min(remaining.len());
+            while end < remaining.len() && query_sketches[remaining[end]].contigs.first()
+                == query_sketches[remaining[end - 1]].contigs.first() {
+                end += 1;
             }
+            let hits: Vec<_> = remaining[..end].par_iter().map(compare_query).flatten_iter().collect();
+            file_io::write_query_ref_list(&hits, &command_params.out_file_name, command_params.max_results,
+                sketch_params.use_aa, command_params.est_ci, command_params.detailed_out, append);
+            append = true;
+            remaining = &remaining[end..];
+            if processed / 100 != (processed + end) / 100 {
+                info!("{} query sequences processed.", processed + end);
+            }
+            processed += end;
         }
-    });
-    let anis = anis.into_inner().unwrap();
-    
-    file_io::write_query_ref_list(
-        &anis,
-        &command_params.out_file_name,
-        command_params.max_results,
-        sketch_params.use_aa,
-        command_params.est_ci,
-        command_params.detailed_out,
-        !*first_write.lock().unwrap()
-    );
+    }
     info!("ANI calculation time: {}", now.elapsed().as_secs_f32());
 }

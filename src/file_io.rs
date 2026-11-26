@@ -615,63 +615,45 @@ pub fn write_query_ref_list(
 ) {
     let id_str = if aai { "AAI" } else { "ANI" };
     let mut query_file_result_map = FxHashMap::default();
-    let out_file = file_name.to_string();
 
-    for i in 0..anis.len() {
-        if anis[i].ani < 0. || anis[i].ani.is_nan() {
+    for result in anis {
+        if result.ani < 0. || result.ani.is_nan() {
             continue;
         }
-        let _ani = if anis[i].ani < 0. {
-            "NA".to_string()
-        } else {
-            format!("{}", anis[i].ani)
-        };
-        let results = query_file_result_map
-            .entry(&anis[i].query_contig)
-            .or_insert(vec![]);
-        results.push(&anis[i]);
+        query_file_result_map
+            .entry(&result.query_contig)
+            .or_insert_with(Vec::new)
+            .push(result);
     }
-    let mut sorted_keys = query_file_result_map.keys().collect::<Vec<&&String>>();
-    sorted_keys.sort();
+    let mut groups: Vec<_> = query_file_result_map.into_iter().collect();
+    groups.sort_unstable_by_key(|(query_contig, _)| *query_contig);
 
-    if out_file.is_empty() {
-        let stdout = io::stdout();
-        let mut handle = stdout.lock();
-        if !append{
-            write_header(&mut handle, id_str, est_ci, detailed_out);
-        }
-        for key in sorted_keys {
-            let mut anis = query_file_result_map[key].clone();
-
-            anis.sort_by(|y, x| x.ani.partial_cmp(&y.ani).unwrap());
-            for i in 0..usize::min(n, anis.len()) {
-                write_ani_res(&mut handle, anis[i], est_ci, detailed_out);
-            }
-        }
-    } else {
-        let mut handle;
-        if append{
-            let file = OpenOptions::new()
+    let output: Box<dyn Write> = if file_name.is_empty() {
+        Box::new(io::stdout().lock())
+    } else if append {
+        Box::new(
+            OpenOptions::new()
                 .append(true)
                 .create(true)
-                .open(out_file).expect(file_name);
-            handle = BufWriter::new(file);
-        }
-        else{
-            handle = BufWriter::new(File::create(out_file).expect(file_name));
-        }
+                .open(file_name)
+                .expect(file_name),
+        )
+    } else {
+        Box::new(File::create(file_name).expect(file_name))
+    };
+    let mut handle = BufWriter::new(output);
 
-        if !append{
-            write_header(&mut handle, id_str, est_ci, detailed_out);
+    if !append {
+        write_header(&mut handle, id_str, est_ci, detailed_out);
+    }
+    for (_, mut results) in groups {
+        results.sort_by(|a, b| b.ani.partial_cmp(&a.ani).unwrap());
+        for result in results.into_iter().take(n) {
+            write_ani_res(&mut handle, result, est_ci, detailed_out);
         }
-        for key in sorted_keys {
-            let mut anis = query_file_result_map[key].clone();
-
-            anis.sort_by(|y, x| x.ani.partial_cmp(&y.ani).unwrap());
-            for i in 0..usize::min(n, anis.len()) {
-                write_ani_res(&mut handle, anis[i], est_ci, detailed_out);
-            }
-        }
+    }
+    if file_name.is_empty() {
+        handle.flush().unwrap();
     }
 }
 

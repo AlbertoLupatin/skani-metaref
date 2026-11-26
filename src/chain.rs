@@ -1,3 +1,4 @@
+use crate::indexed_seeds::IndexedSeeds;
 use crate::params::*;
 use gbdt::gradient_boost::GBDT;
 use crate::types::*;
@@ -6,11 +7,9 @@ use crate::regression;
 
 use fxhash::FxHashMap;
 use log::*;
-use partitions::*;
-use std::mem;
-extern crate interval;
-use gcollections::ops::set::*;
-use interval::interval_set::*;
+use std::borrow::Cow;
+use std::ops::Range;
+use smallvec::SmallVec;
 
 fn switch_qr(med_ctg_len_r: f64, med_ctg_len_q: f64, q_sk_len: f64,r_sk_len: f64, query_file_name: &str, ref_file_name: &str)-> bool{
     let score_query = q_sk_len
@@ -144,7 +143,7 @@ pub fn chain_seeds(
     query_sketch: &Sketch,
     map_params: MapParams,
 ) -> AniEstResult {
-    chain_seeds_impl(ref_sketch, query_sketch, None, map_params)
+    chain_seeds_impl(ref_sketch, query_sketch, SeedTables::Maps, map_params)
 }
 
 /// Same result as `chain_seeds`, with the k-mer tables of both sketches given as pre-flattened,
@@ -158,25 +157,37 @@ pub fn chain_seeds_flat(
     query_flat: &FlatSeeds,
     map_params: MapParams,
 ) -> AniEstResult {
-    chain_seeds_impl(ref_sketch, query_sketch, Some((ref_flat, query_flat)), map_params)
+    chain_seeds_impl(ref_sketch, query_sketch, SeedTables::Flat(ref_flat, query_flat), map_params)
+}
+
+#[derive(Clone, Copy)]
+enum SeedTables<'a> {
+    Maps,
+    Flat(&'a FlatSeeds, &'a FlatSeeds),
+    Indexed(&'a IndexedSeeds, &'a IndexedSeeds),
+}
+
+pub(crate) fn chain_seeds_indexed(
+    reference: &Sketch, query: &Sketch, ref_index: &IndexedSeeds, query_index: &IndexedSeeds,
+    params: MapParams,
+) -> AniEstResult {
+    chain_seeds_impl(reference, query, SeedTables::Indexed(ref_index, query_index), params)
 }
 
 fn chain_seeds_impl(
     ref_sketch: &Sketch,
     query_sketch: &Sketch,
-    flats: Option<(&FlatSeeds, &FlatSeeds)>,
+    flats: SeedTables,
     map_params: MapParams,
 ) -> AniEstResult {
     let (anchor_chunks, switched) = get_anchors(ref_sketch, query_sketch, flats, &map_params);
-    let chain_results = chain_anchors_ani(&anchor_chunks, &map_params);
-    let mut good_intervals = vec![];
-    for i in 0..anchor_chunks.chunks.len() {
-        let chain_result = &chain_results[i];
-        let anchors = &anchor_chunks.chunks[i];
-        get_chain_intervals(&mut good_intervals, chain_result, anchors, &map_params, i);
-    }
+    let mut good_intervals = chain_intervals(anchor_chunks.chunks.iter().map(|f| &anchor_chunks.anchors[f.anchors.clone()]), &map_params);
     let good_interval_chunks =
         get_nonoverlapping_chains(&mut good_intervals, anchor_chunks.chunks.len());
+    let quantiles = match flats {
+        SeedTables::Indexed(r, q) => Some((r.quantiles, q.quantiles)),
+        _ => None,
+    };
     let mut ani = calculate_ani(
         &good_interval_chunks,
         ref_sketch,
@@ -184,6 +195,7 @@ fn chain_seeds_impl(
         &anchor_chunks,
         &map_params,
         switched,
+        quantiles,
     );
     if let Some(model) = map_params.model{
         regression::predict_from_ani_res(&mut ani, model);
@@ -191,13 +203,35 @@ fn chain_seeds_impl(
     ani
 }
 
+/// Count positions in the union of closed intervals. The remaining suffix
+/// excludes positions already counted, including duplicates at shared endpoints.
+fn covered_seed_count(mut seeds: &[GnPosition], ranges: &mut [(GnPosition, GnPosition)]) -> usize {
+    ranges.sort_unstable();
+    let mut count = 0;
+    for &(start, stop) in ranges.iter() {
+        seeds = &seeds[seeds.partition_point(|&pos| pos < start)..];
+        let covered = seeds.partition_point(|&pos| pos <= stop);
+        count += covered;
+        seeds = &seeds[covered..];
+    }
+    count
+}
+
+pub(crate) fn length_quantiles(lengths: &[u32]) -> [u32; 3] {
+    if lengths.is_empty() { return [0; 3]; }
+    let mut sorted = lengths.to_vec();
+    sorted.sort_unstable();
+    [10, 50, 90].map(|percent| sorted[sorted.len() * percent / 100])
+}
+
 fn calculate_ani(
-    int_chunks: &Vec<Vec<ChainInterval>>,
+    int_chunks: &[SmallVec<[ChainInterval; 1]>],
     ref_sketch: &Sketch,
     query_sketch: &Sketch,
-    anchor_chunks: &AnchorChunks,
+    anchor_chunks: &Fragments,
     map_params: &MapParams,
     switched: bool,
+    quantiles: Option<([u32; 3], [u32; 3])>,
 ) -> AniEstResult {
     let k = map_params.k;
     let mut ani_ests = vec![];
@@ -217,8 +251,9 @@ fn calculate_ani(
     let mut rightmost_interval = &ChainInterval::default();
     let mut avg_chain_int_len = 0;
     let mut num_chains = 0;
+    let mut covered_ranges = SmallVec::<[(GnPosition, GnPosition); 4]>::new();
     for (i, intervals) in int_chunks.iter().enumerate() {
-        let mut all_intervals = vec![].to_interval_set();
+        covered_ranges.clear();
         let mut total_anchors = 0;
         let mut total_bases_contained_query = 0;
         let mut _total_bases_contained_ref = 0;
@@ -260,7 +295,7 @@ fn calculate_ani(
             let start =
                 (i32::max(int.interval_on_query.0 as i32 - c as i32, 0)) as u32;
             let stop = int.interval_on_query.1 + c;
-            all_intervals = all_intervals.union(&vec![(start, stop)].to_interval_set());
+            covered_ranges.push((start, stop));
             //interval_vec.insert(int_insert, i);
             if sensitive_af{
                 total_query_bases +=  int.query_range_len() - int.overlap + 2 * c + k as GnPosition;
@@ -284,13 +319,8 @@ fn calculate_ani(
             total_ref_range += total_range_query.1 - total_range_query.0 + 2 * c + map_params.k as GnPosition;
         }
 
-        let mut num_seeds_in_intervals = 0;
-        let mut upper_lower_seeds = 0;
-        for pos in anchor_chunks.seeds_in_chunk[i].iter() {
-            if all_intervals.contains(pos) {
-                num_seeds_in_intervals += 1;
-            }
-        }
+        let seeds = anchor_chunks.seeds(i);
+        let num_seeds_in_intervals = covered_seed_count(seeds, &mut covered_ranges);
 
         let mut left_spacing_est =  0;
         let mut right_spacing_est = 0;
@@ -344,15 +374,10 @@ fn calculate_ani(
         //        let spacing_est = (total_range_query.1 - total_range_query.0
         //            + 2 * ref_sketch.c as GnPosition)
         //            / num_seeds_in_intervals as GnPosition;
-        for pos in anchor_chunks.seeds_in_chunk[i].iter() {
-            if *pos + left_spacing_est >= total_range_query.0
-                && *pos <= total_range_query.1 + right_spacing_est
-            {
-                upper_lower_seeds += 1;
-            }
-        }
+        let first = seeds.partition_point(|&pos| pos < total_range_query.0.saturating_sub(left_spacing_est));
+        let upper_lower_seeds = seeds[first..].partition_point(|&pos| pos <= total_range_query.1 + right_spacing_est);
 
-        let mut anchors_in_chunk_considered = anchor_chunks.seeds_in_chunk[i].len();
+        let mut anchors_in_chunk_considered = seeds.len();
         let putative_ani = f64::powf(
 //                        total_anchors as f64 / (upper_lower_seeds) as f64,
             total_anchors as f64 / (num_seeds_in_intervals) as f64,
@@ -377,7 +402,7 @@ fn calculate_ani(
                 anchors_in_chunk_considered = upper_lower_seeds;
             }
             else{
-                anchors_in_chunk_considered = anchor_chunks.seeds_in_chunk[i].len();
+                anchors_in_chunk_considered = seeds.len();
             }
         }
 
@@ -408,11 +433,11 @@ fn calculate_ani(
 
         //        ani_ests.push((ani_est, anchor_chunks.seeds_in_chunk[i]));
         if map_params.amino_acid {
-//            ani_ests.push((ani_est, anchor_chunks.seeds_in_chunk[i].len() / 6));
-            ani_ests.push((ani_est, anchor_chunks.seeds_in_chunk[i].len() / 6));
+//            ani_ests.push((ani_est, seeds.len() / 6));
+            ani_ests.push((ani_est, seeds.len() / 6));
 //            ani_ests.push((ani_est, 1));
         } else {
-            //ani_ests.push((ani_est, anchor_chunks.seeds_in_chunk[i].len()));
+            //ani_ests.push((ani_est, seeds.len()));
             ani_ests.push((ani_est, anchors_in_chunk_considered));
         }
         //                        ani_ests.push((ani_est, upper_lower_seeds));
@@ -421,7 +446,7 @@ fn calculate_ani(
             ani_est,
             total_range_query,
             total_anchors,
-            anchor_chunks.seeds_in_chunk[i].len(),
+            seeds.len(),
         );
         trace!(
             "Intervals {:?}, Num Anchors in Interval {}, Total Anchors {}",
@@ -535,18 +560,9 @@ fn calculate_ani(
         final_ani = -1.;
     }
 
-    let mut sorted_contigs_q = query_sketch.contig_lengths.clone();
-    let mut sorted_contigs_r = ref_sketch.contig_lengths.clone();
-    sorted_contigs_q.sort();
-    sorted_contigs_r.sort();
-    let qs_lens = sorted_contigs_q.len();
-    let rs_lens = sorted_contigs_r.len();
-    let contig_quants_q = [sorted_contigs_q[qs_lens * 10 / 100 ], sorted_contigs_q[qs_lens* 50 / 100], sorted_contigs_q[qs_lens * 90 / 100]];
-    let contig_quants_r = [sorted_contigs_r[rs_lens * 10 / 100 ], sorted_contigs_r[rs_lens* 50 / 100], sorted_contigs_r[rs_lens * 90 / 100]];
-//    let mean_contig_len_q = query_sketch.contig_lengths.iter().map(|x| *x as f64).sum::<f64>()
-//        /(query_sketch.contig_lengths.len() as f64);
-//    let mean_contig_len_r = ref_sketch.contig_lengths.iter().map(|x| *x as f64).sum::<f64>()
-//        /(ref_sketch.contig_lengths.len() as f64);
+    let (contig_quants_r, contig_quants_q) = quantiles.unwrap_or_else(|| (
+        length_quantiles(&ref_sketch.contig_lengths), length_quantiles(&query_sketch.contig_lengths),
+    ));
 
     AniEstResult {
         ani: final_ani as f32,
@@ -644,7 +660,7 @@ impl FlatSeeds {
             None => return FlatSeeds { kmers: vec![], offsets: vec![0], positions: vec![], po_positions: vec![], rank_of_entry: vec![] },
         };
         let mut kmers: Vec<SeedBits> = map.keys().copied().collect();
-        kmers.sort_unstable();
+        radix_sort_u32(&mut kmers);
         let mut offsets = Vec::with_capacity(kmers.len() + 1);
         let mut positions = Vec::with_capacity(map.values().map(|v| v.len()).sum());
         offsets.push(0u32);
@@ -652,12 +668,18 @@ impl FlatSeeds {
             positions.extend(map[kmer].iter().cloned());
             offsets.push(positions.len() as u32);
         }
-        let mut pos_order: Vec<u32> = (0..positions.len() as u32).collect();
-        pos_order.sort_unstable_by_key(|&e| (positions[e as usize].contig_index, positions[e as usize].pos, e));
-        let po_positions: Vec<SeedPosition> = pos_order.iter().map(|&e| positions[e as usize].clone()).collect();
+        // Cache the coordinate in the sort record. The entry index breaks ties
+        // exactly as in k-mer order without indirect loads during comparisons.
+        let mut pos_order: Vec<_> = positions.iter().enumerate().map(|(entry, pos)| {
+            let coordinate = (u64::from(pos.contig_index) << 32) | u64::from(pos.pos);
+            (coordinate, entry as u32)
+        }).collect();
+        pos_order.sort_unstable();
+        let mut po_positions = Vec::with_capacity(positions.len());
         let mut rank_of_entry = vec![0u32; positions.len()];
-        for (t, &e) in pos_order.iter().enumerate() {
-            rank_of_entry[e as usize] = t as u32;
+        for (_, entry) in pos_order {
+            rank_of_entry[entry as usize] = po_positions.len() as u32;
+            po_positions.push(positions[entry as usize].clone());
         }
         FlatSeeds { kmers, offsets, positions, po_positions, rank_of_entry }
     }
@@ -852,95 +874,79 @@ fn radix_sort_u64(keys: &mut Vec<u64>, bits: u32) {
 }
 
 
-/// The chunking loop of get_anchors with each chunk copied out of the sorted anchors as one slice
-/// instead of one push per anchor (MetaRef patch). Same boundaries (including the empty chunks the
-/// loop emits when an anchor lies more than one fragment past the current end point), same
-/// lengths and same seeds-in-block. The original loop drops anchors (and can spin in its final
-/// block) only when the contig being closed has no recorded query positions; every anchor's contig
-/// always has some, but if not, None is returned and the caller runs the original loop.
-fn chunk_anchors_fast(anchors: &[Anchor], qpa: &[Vec<GnPosition>], fragment_length: usize)
-    -> Option<(Vec<Vec<Anchor>>, Vec<u32>, Vec<Vec<GnPosition>>)> {
-    if anchors.is_empty() {
-        return None;
-    }
-    for a in anchors.iter() {
-        if qpa[a.query_contig as usize].is_empty() {
-            return None;
-        }
-    }
-    let fl = fragment_length as u32;
-    let mut lengths = vec![];
-    let mut chunks: Vec<Vec<Anchor>> = vec![];
-    let mut block_seeds: Vec<Vec<GnPosition>> = vec![];
-    let mut last_query_contig = anchors[0].query_contig;
-    let mut curr_end_point = anchors[0].query_pos + fl;
-    let mut running_counter = 0usize;
-    let mut chunk_start = 0usize;
-    for (idx, anchor) in anchors.iter().enumerate() {
-        if last_query_contig != anchor.query_contig || anchor.query_pos > curr_end_point {
-            let qp_list = &qpa[last_query_contig as usize];
-            let mut seed_pos_in_block = Vec::with_capacity(block_seeds.last().map_or(0, |v: &Vec<GnPosition>| v.len()));
-            while running_counter < qp_list.len() && qp_list[running_counter] <= curr_end_point {
-                seed_pos_in_block.push(qp_list[running_counter]);
-                running_counter += 1;
-            }
-            block_seeds.push(seed_pos_in_block);
-            curr_end_point += fl;
-            chunks.push(anchors[chunk_start..idx].to_vec());
-            chunk_start = idx;
-            lengths.push(fl);
-            if last_query_contig != anchor.query_contig {
-                curr_end_point = anchor.query_pos + fl;
-                running_counter = 0;
-            }
-        }
-        last_query_contig = anchor.query_contig;
-    }
-    if chunk_start < anchors.len() {
-        let curr = &anchors[chunk_start..];
-        let last = &curr[curr.len() - 1];
-        let qp_list = &qpa[last_query_contig as usize];
-        let mut seed_pos_in_block = vec![];
-        while running_counter < qp_list.len()
-            && (qp_list[running_counter] <= last.query_pos || last_query_contig != last.query_contig) {
-            seed_pos_in_block.push(qp_list[running_counter]);
-            running_counter += 1;
-        }
-        lengths.push(last.query_pos - curr[0].query_pos);
-        chunks.push(curr.to_vec());
-        block_seeds.push(seed_pos_in_block);
-    }
-    Some((chunks, lengths, block_seeds))
+struct Fragment {
+    anchors: Range<usize>,
+    contig: usize,
+    seeds: Range<usize>,
 }
 
-fn get_anchors(
+#[derive(Default)]
+struct Fragments<'a> {
+    anchors: Vec<Anchor>,
+    positions: Vec<Cow<'a, [GnPosition]>>,
+    chunks: Vec<Fragment>,
+}
+
+impl<'a> Fragments<'a> {
+    fn new(anchors: Vec<Anchor>, positions: Vec<Cow<'a, [GnPosition]>>, length: u32) -> Self {
+        let mut chunks = Vec::new();
+        if let Some(first) = anchors.first() {
+            let mut start = 0;
+            let mut seed_start = 0;
+            let mut end_pos = first.query_pos + length;
+            loop {
+                let contig = anchors[start].query_contig;
+                // The original loop accepts the first anchor even after a gap
+                // longer than one fragment, then advances the endpoint once.
+                let end = start + 1 + anchors[start + 1..].partition_point(|a| {
+                    a.query_contig == contig && a.query_pos <= end_pos
+                });
+                let last = end == anchors.len();
+                let seed_limit = if last { anchors[end - 1].query_pos } else { end_pos };
+                let coords = &positions[contig as usize];
+                let seed_end = seed_start + coords[seed_start..].partition_point(|&p| p <= seed_limit);
+                chunks.push(Fragment { anchors: start..end, contig: contig as usize, seeds: seed_start..seed_end });
+                if last { break; }
+                start = end;
+                if anchors[start].query_contig == contig {
+                    end_pos += length;
+                    seed_start = seed_end;
+                } else {
+                    end_pos = anchors[start].query_pos + length;
+                    seed_start = 0;
+                }
+            }
+        }
+        Self { anchors, positions, chunks }
+    }
+
+    fn seeds(&self, i: usize) -> &[GnPosition] {
+        let fragment = &self.chunks[i];
+        &self.positions[fragment.contig][fragment.seeds.clone()]
+    }
+}
+
+fn get_anchors<'a>(
     ref_sketch: &Sketch,
     query_sketch: &Sketch,
-    flats: Option<(&FlatSeeds, &FlatSeeds)>,
+    flats: SeedTables<'a>,
     map_params: &MapParams,
-) -> (AnchorChunks, bool) {
+) -> (Fragments<'a>, bool) {
     let k = map_params.k;
-    let mut query_positions_all;
+    let indexed_positions;
     let switched;
     if ref_sketch.contig_lengths.is_empty() || query_sketch.contig_lengths.is_empty(){
-        return (AnchorChunks::default(), true);
+        return (Fragments::default(), true);
     }
 //    let score_query = query_sketch.total_sequence_length as f64
 //    let score_ref = ref_sketch.total_sequence_length as f64
 //        * (ref_sketch.total_sequence_length as f64 / ref_sketch.contigs.len() as f64).ln();
 //
-    let mut ctgs_q = query_sketch.contig_lengths.iter().collect::<Vec<&GnPosition>>();
-    let mean_ctg_len_q = query_sketch.contig_lengths.iter().map(|x| *x as f64).sum::<f64>()
-        /(query_sketch.contig_lengths.len() as f64);
-    ctgs_q.sort_unstable();
-//    let med_ctg_len_q = *ctgs_q[query_sketch.contig_lengths.len()/2] as f64;
-    let mean_ctg_len_r = ref_sketch.contig_lengths.iter().map(|x| *x as f64).sum::<f64>()
-        /(ref_sketch.contig_lengths.len() as f64);
-
-//    let score_query = (query_sketch.total_sequence_length as f64)
-//        * f64::min(med_ctg_len_q, 40000.);
-//    let score_ref = (ref_sketch.total_sequence_length as f64)
-//        * f64::min(med_ctg_len_r, 40000.);
+    let mean = |s: &Sketch| s.contig_lengths.iter().map(|&n| f64::from(n)).sum::<f64>() / s.contig_lengths.len() as f64;
+    let (mean_ctg_len_r, mean_ctg_len_q) = match flats {
+        SeedTables::Indexed(r, q) => (r.mean_length, q.mean_length),
+        _ => (mean(ref_sketch), mean(query_sketch)),
+    };
 
     let query_length_markers_proxy;
     let ref_length_markers_proxy;
@@ -955,17 +961,26 @@ fn get_anchors(
     }
     if switch_qr(mean_ctg_len_r,mean_ctg_len_q, query_length_markers_proxy, ref_length_markers_proxy, &query_sketch.file_name, &ref_sketch.file_name){
         switched = true;
-        query_positions_all = vec![vec![]; ref_sketch.contigs.len()];
     } else {
         switched = false;
-        query_positions_all = vec![vec![]; query_sketch.contigs.len()];
     }
+    let contigs = if switched { ref_sketch.contigs.len() } else { query_sketch.contigs.len() };
+    let mut query_positions_all = if matches!(flats, SeedTables::Indexed(..)) { Vec::new() } else { vec![Vec::new(); contigs] };
     let mut anchors = vec![];
     let mut query_kmers_with_hits = 0;
     let mut presorted = false;
     let n_kmers_ref;
     let n_kmers_query;
-    if let Some((ref_flat, query_flat)) = flats {
+    if let SeedTables::Indexed(ref_index, query_index) = flats {
+        let (fr, fq) = if switched { (query_index, ref_index) } else { (ref_index, query_index) };
+        n_kmers_ref = fr.len();
+        n_kmers_query = fq.len();
+        let pair = fr.anchors(fq, map_params.index_chain_band, &mut query_kmers_with_hits);
+        anchors = pair.0;
+        indexed_positions = Some(pair.1);
+        presorted = true;
+    } else if let SeedTables::Flat(ref_flat, query_flat) = flats {
+        indexed_positions = None;
         // Effective ref/query after switch_qr, exactly as the hash-map branch below picks them.
         let (fr, fq) = if switched { (query_flat, ref_flat) } else { (ref_flat, query_flat) };
         n_kmers_ref = fr.kmers.len();
@@ -1021,7 +1036,6 @@ fn get_anchors(
         }
         anchors.reserve(fq.positions.len());
         let mut group_start = 0usize;
-        let mut needs_group_sort = false;
         let mut last_key: (u32, u32) = (u32::MAX, u32::MAX);
         // pre-size the per-contig position lists (upper bound: the contig's seed count)
         {
@@ -1062,7 +1076,7 @@ fn get_anchors(
                 let key = (qpos.contig_index, qpos.pos);
                 if key != last_key {
                     if anchors.len() - group_start > 1 {
-                        needs_group_sort = true;
+                        anchors[group_start..].sort_unstable();
                     }
                     group_start = anchors.len();
                     last_key = key;
@@ -1081,24 +1095,11 @@ fn get_anchors(
             }
         }
         if anchors.len() - group_start > 1 {
-            needs_group_sort = true;
-        }
-        if needs_group_sort {
-            let mut a = 0;
-            while a < anchors.len() {
-                let mut b = a + 1;
-                while b < anchors.len() && anchors[b].query_contig == anchors[a].query_contig
-                    && anchors[b].query_pos == anchors[a].query_pos {
-                    b += 1;
-                }
-                if b - a > 1 {
-                    anchors[a..b].sort_unstable();
-                }
-                a = b;
-            }
+            anchors[group_start..].sort_unstable();
         }
         presorted = true;
     } else {
+    indexed_positions = None;
     let kmer_seeds_ref;
     let kmer_seeds_query;
     if switched {
@@ -1151,7 +1152,7 @@ fn get_anchors(
             "no anchors found for {}, {}",
             &ref_sketch.file_name, &query_sketch.file_name
         );
-        return (AnchorChunks::default(), true);
+        return (Fragments::default(), true);
     }
     if !presorted {
         sort_anchors_exact(&mut anchors);
@@ -1172,116 +1173,8 @@ fn get_anchors(
         ref_sketch.file_name,
         query_sketch.file_name,
     );
-    if let Some((chunks, lengths, block_seeds)) =
-        chunk_anchors_fast(&anchors, &query_positions_all, map_params.fragment_length) {
-        return (
-            AnchorChunks {
-                chunks,
-                lengths,
-                seeds_in_chunk: block_seeds,
-            },
-            switched,
-        );
-    }
-    let mut lengths = vec![];
-    let mut chunks = vec![];
-    let mut curr_anchor_chunk = vec![];
-    let mut block_seeds = vec![];
-    let smallest_anchor_query_pos = anchors[0].query_pos;
-    let mut last_query_contig = anchors[0].query_contig;
-    let mut curr_end_point = smallest_anchor_query_pos + map_params.fragment_length as u32;
-    let mut running_counter = 0;
-    for anchor in anchors {
-        if last_query_contig != anchor.query_contig || anchor.query_pos > curr_end_point {
-            if query_positions_all[last_query_contig as usize].is_empty() {
-                warn!("{}", &query_sketch.contigs[last_query_contig as usize]);
-                continue;
-            }
-            let mut _num_seeds_in_block = 0;
-            let mut seed_pos_in_block = Vec::with_capacity(block_seeds.last().map_or(0, |v: &Vec<GnPosition>| v.len()));
-            let mut first_iter = true;
-            loop {
-                if running_counter >= query_positions_all[last_query_contig as usize].len() {
-                    break;
-                }
-                if query_positions_all[last_query_contig as usize][running_counter]
-                    <= curr_end_point
-                {
-                    if first_iter {
-                        first_iter = false;
-                        trace!(
-                            "start {}",
-                            query_positions_all[last_query_contig as usize][running_counter]
-                        );
-                    }
-                    seed_pos_in_block
-                        .push(query_positions_all[last_query_contig as usize][running_counter]);
-                    running_counter += 1;
-                    _num_seeds_in_block += 1;
-                } else {
-                    trace!(
-                        "end {}",
-                        query_positions_all[last_query_contig as usize][running_counter - 1]
-                    );
-                    break;
-                }
-            }
-            block_seeds.push(seed_pos_in_block);
-            curr_end_point += map_params.fragment_length as u32;
-            let prev_len = curr_anchor_chunk.len();
-            chunks.push(mem::take(&mut curr_anchor_chunk));
-            curr_anchor_chunk = Vec::with_capacity(prev_len);
-            lengths.push(map_params.fragment_length as u32);
-            if last_query_contig != anchor.query_contig {
-                curr_end_point = anchor.query_pos + map_params.fragment_length as u32;
-                running_counter = 0;
-            }
-        }
-        last_query_contig = anchor.query_contig;
-        curr_anchor_chunk.push(anchor);
-    }
-    if !curr_anchor_chunk.is_empty() {
-        let mut _num_seeds_in_block = 0;
-        let mut seed_pos_in_block = vec![];
-        loop {
-            if query_positions_all[last_query_contig as usize].is_empty() {
-                warn!("{}", &query_sketch.contigs[last_query_contig as usize]);
-                continue;
-            }
-            if running_counter >= query_positions_all[last_query_contig as usize].len() {
-                break;
-            }
-            if (query_positions_all[last_query_contig as usize][running_counter]
-                <= curr_anchor_chunk[curr_anchor_chunk.len() - 1].query_pos)
-                || (last_query_contig
-                    != curr_anchor_chunk[curr_anchor_chunk.len() - 1].query_contig)
-            {
-                seed_pos_in_block
-                    .push(query_positions_all[last_query_contig as usize][running_counter]);
-                running_counter += 1;
-                _num_seeds_in_block += 1;
-            } else {
-                break;
-            }
-        }
-        lengths.push(
-            curr_anchor_chunk[curr_anchor_chunk.len() - 1].query_pos
-                - curr_anchor_chunk[0].query_pos,
-        );
-        chunks.push(mem::take(&mut curr_anchor_chunk));
-        block_seeds.push(seed_pos_in_block);
-    }
-
-    assert!(block_seeds.len() == chunks.len());
-
-    (
-        AnchorChunks {
-            chunks,
-            lengths,
-            seeds_in_chunk: block_seeds,
-        },
-        switched,
-    )
+    let positions = indexed_positions.unwrap_or_else(|| query_positions_all.into_iter().map(Cow::Owned).collect());
+    (Fragments::new(anchors, positions, map_params.fragment_length as u32), switched)
 }
 
 
@@ -1295,104 +1188,29 @@ struct DpScratch {
     ns: Vec<i32>,
 }
 
-/// Integer, branch-free form of the chaining DP of chain_anchors_ani (MetaRef patch). Returns false
-/// without touching anything when the chunk does not meet the conditions under which it is provably
-/// identical, and the caller then runs the original loop.
-///
-/// Why it is the same computation:
-/// - Candidates. The original scans j = i-1, i-2, ... skipping other-ref-contig anchors without
-///   testing its break, and breaks at the first same-ref-contig j with
-///   (q_i - q_j > past_chain_length || i - j > band). With one query contig and query_pos
-///   non-decreasing in the chunk (checked), that predicate is monotone in j, so the anchors it
-///   evaluates are exactly the same-ref-contig ones in [lo, i).
-/// - Scores. score_anchors converts u32 positions to f64 and only adds, subtracts, takes abs and
-///   compares, so with an integral anchor_score / max_gap_length (checked) every new_score is an
-///   integer below 2^53 and i32 arithmetic gives the same numbers (positions < 2^31 and
-///   anchor_score * chunk length < 2^30 are checked, so nothing that can be selected overflows).
-/// - Selection. `new_score > best_score` scanning j downwards from best_score = 0 keeps the
-///   maximum valid score if it is > 0, ties going to the first one seen, i.e. the largest j.
-/// The union-find calls are made in the same order with the same arguments.
-
-/// AVX2 form of the candidate loop in chain_dp_int: the same wrapping i32 arithmetic and the same
-/// validity conditions, eight candidates per instruction, then the same selection (maximum if > 0,
-/// ties to the largest index). Returns (best, k of the chosen candidate or usize::MAX).
-/// Slices start at `lo` and must hold at least w + 8 entries (padding). (MetaRef patch.)
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn dp_window_avx2(cqi: i32, cri: i32, crc: u32, ctag: u32, sign: i32, qs: &[i32], rs: &[i32], rcs: &[u32],
-                         tags: &[u32], scs: &[i32], w: usize, a_int: i32, g_int: i32, lin_int: i32) -> (i32, usize) {
-    use std::arch::x86_64::*;
-    let v_cq = _mm256_set1_epi32(cqi);
-    let v_cr = _mm256_set1_epi32(cri);
-    let v_crc = _mm256_set1_epi32(crc as i32);
-    let v_ctag = _mm256_set1_epi32(ctag as i32);
-    let v_sign = _mm256_set1_epi32(sign);
-    let v_a = _mm256_set1_epi32(a_int);
-    let v_g = _mm256_set1_epi32(g_int);
-    let v_lin = _mm256_set1_epi32(lin_int);
-    let v_zero = _mm256_setzero_si256();
-    let v_ones = _mm256_set1_epi32(-1);
-    let v_min = _mm256_set1_epi32(i32::MIN);
-    let lane = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
-    let v_w = _mm256_set1_epi32(w as i32);
-    let mut out = [i32::MIN; 32];
-    let blocks = (w + 7) / 8;
-    let mut v_max = v_min;
-    for b in 0..blocks {
-        let o = b * 8;
-        let q = _mm256_loadu_si256(qs.as_ptr().add(o) as *const __m256i);
-        let r = _mm256_loadu_si256(rs.as_ptr().add(o) as *const __m256i);
-        let rc = _mm256_loadu_si256(rcs.as_ptr().add(o) as *const __m256i);
-        let tg = _mm256_loadu_si256(tags.as_ptr().add(o) as *const __m256i);
-        let sc = _mm256_loadu_si256(scs.as_ptr().add(o) as *const __m256i);
-        let dq = _mm256_sub_epi32(v_cq, q);
-        let dr = _mm256_mullo_epi32(v_sign, _mm256_sub_epi32(v_cr, r));
-        let gap = _mm256_abs_epi32(_mm256_sub_epi32(dr, dq));
-        let mut valid = _mm256_and_si256(_mm256_cmpeq_epi32(rc, v_crc), _mm256_cmpeq_epi32(tg, v_ctag));
-        valid = _mm256_andnot_si256(_mm256_cmpeq_epi32(r, v_cr), valid);
-        valid = _mm256_andnot_si256(_mm256_cmpeq_epi32(q, v_cq), valid);
-        valid = _mm256_andnot_si256(_mm256_cmpgt_epi32(dq, v_lin), valid);
-        valid = _mm256_andnot_si256(_mm256_cmpgt_epi32(dr, v_lin), valid);
-        valid = _mm256_and_si256(_mm256_cmpgt_epi32(dr, v_zero), valid);
-        valid = _mm256_andnot_si256(_mm256_cmpgt_epi32(gap, v_g), valid);
-        // only k < w are candidates
-        let idx = _mm256_add_epi32(lane, _mm256_set1_epi32(o as i32));
-        valid = _mm256_and_si256(_mm256_cmpgt_epi32(v_w, idx), valid);
-        let v = _mm256_add_epi32(_mm256_sub_epi32(v_a, gap), sc);
-        let ns = _mm256_blendv_epi8(v_min, v, valid);
-        let _ = v_ones;
-        v_max = _mm256_max_epi32(v_max, ns);
-        _mm256_storeu_si256(out.as_mut_ptr().add(o) as *mut __m256i, ns);
-    }
-    // horizontal max
-    let hi = _mm256_extracti128_si256(v_max, 1);
-    let lo4 = _mm256_castsi256_si128(v_max);
-    let m4 = _mm_max_epi32(hi, lo4);
-    let m2 = _mm_max_epi32(m4, _mm_shuffle_epi32(m4, 0b01_00_11_10));
-    let m1 = _mm_max_epi32(m2, _mm_shuffle_epi32(m2, 0b10_11_00_01));
-    let m = _mm_cvtsi128_si32(m1);
-    if m > 0 {
-        let mut k = w;
-        while k > 0 {
-            k -= 1;
-            if out[k] == m {
-                return (m, k);
-            }
-        }
-    }
-    (0, usize::MAX)
+/// A zero-gap link from a highest-scoring predecessor attains the upper
+/// bound on any extension. The immediately preceding anchor also wins ties.
+#[inline]
+fn adjacent_zero_gap(prev: &Anchor, curr: &Anchor, max_distance: u32) -> bool {
+    let dq = curr.query_pos - prev.query_pos;
+    let dr = if curr.reverse_match {
+        prev.ref_pos as i32 - curr.ref_pos as i32
+    } else {
+        curr.ref_pos as i32 - prev.ref_pos as i32
+    };
+    dq != 0 && dq <= max_distance && dr == dq as i32
+        && curr.ref_contig == prev.ref_contig && curr.reverse_match == prev.reverse_match
+        && curr.ref_phase == prev.ref_phase && curr.query_phase == prev.query_phase
 }
 
-
 /// The per-anchor loop of chain_dp_int for a whole chunk, compiled with AVX2 so the 8-wide
-/// candidate window is inlined. Same arithmetic and selection as the scalar loop (see there and
-/// dp_window_avx2); the winning index is found with a compare/movemask on the stored score vectors
+/// candidate window is inlined. Same arithmetic and selection as the scalar loop.
+/// The winning index is found with a compare/movemask on the stored score vectors
 /// (highest lane holding the maximum = largest j). (MetaRef patch.)
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn dp_chunk_avx2(anchor_chunk: &[Anchor], s: &mut DpScratch, past_chain_length: u32, band: usize, a_int: i32,
-                        g_int: i32, lin_int: i32, pointer_vec: &mut Vec<usize>, score_vec: &mut Vec<f64>,
-                        chain_part: &mut ChainPart) {
+                        g_int: i32, lin_int: i32, pointer_vec: &mut [usize], score_vec: &mut [f64]) {
     use std::arch::x86_64::*;
     let n = anchor_chunk.len();
     let v_a = _mm256_set1_epi32(a_int);
@@ -1409,8 +1227,20 @@ unsafe fn dp_chunk_avx2(anchor_chunk: &[Anchor], s: &mut DpScratch, past_chain_l
     // window [lo, i) is exactly the j in [i - band, i) with q_i - q_j <= past_chain_length (monotone).
     let v_pcl = _mm256_set1_epi32(past_chain_length as i32);
     let mut nsv: [__m256i; 4] = [v_min; 4];
+    let max_distance = past_chain_length.min(lin_int as u32);
+    let mut peak_score = 0;
+    let mut last_score = 0;
     for i in 0..n {
-        chain_part.push(i);
+        if i > 0 && band > 0 && a_int > 0 && last_score == peak_score
+            && adjacent_zero_gap(&anchor_chunk[i - 1], &anchor_chunk[i], max_distance)
+        {
+            last_score += a_int;
+            peak_score = last_score;
+            s.sc[i] = last_score;
+            score_vec[i] = last_score as f64;
+            pointer_vec[i] = i - 1;
+            continue;
+        }
         let lo = i.saturating_sub(band);
         let w = i - lo;
         let v_cq = _mm256_set1_epi32(*q_ptr.add(i));
@@ -1470,20 +1300,35 @@ unsafe fn dp_chunk_avx2(anchor_chunk: &[Anchor], s: &mut DpScratch, past_chain_l
         }
         *s.sc.as_mut_ptr().add(i) = best;
         score_vec[i] = best as f64;
+        last_score = best;
+        peak_score = peak_score.max(best);
         pointer_vec[i] = best_prev_index;
-        if best_prev_index != i {
-            chain_part.union(i, best_prev_index);
-        }
     }
 }
 
+/// Integer form of the chaining DP. Returns false
+/// without touching anything when the chunk does not meet the conditions under which it is provably
+/// identical, and the caller then runs the original loop.
+///
+/// Why it is the same computation:
+/// - Candidates. The original scans j = i-1, i-2, ... skipping other-ref-contig anchors without
+///   testing its break, and breaks at the first same-ref-contig j with
+///   (q_i - q_j > past_chain_length || i - j > band). With one query contig and query_pos
+///   non-decreasing in the chunk (checked), that predicate is monotone in j, so the anchors it
+///   evaluates are exactly the same-ref-contig ones in [lo, i).
+/// - Scores. score_anchors converts u32 positions to f64 and only adds, subtracts, takes abs and
+///   compares, so with an integral anchor_score / max_gap_length (checked) every new_score is an
+///   integer below 2^53 and i32 arithmetic gives the same numbers (positions < 2^31 and
+///   anchor_score * chunk length < 2^30 are checked, so nothing that can be selected overflows).
+/// - Selection. `new_score > best_score` scanning j downwards from best_score = 0 keeps the
+///   maximum valid score if it is > 0, ties going to the first one seen, i.e. the largest j.
+/// The selected predecessor and score are recorded for each anchor.
 fn chain_dp_int(
     anchor_chunk: &[Anchor],
     map_params: &MapParams,
     past_chain_length: u32,
-    pointer_vec: &mut Vec<usize>,
-    score_vec: &mut Vec<f64>,
-    chain_part: &mut ChainPart,
+    pointer_vec: &mut [usize],
+    score_vec: &mut [f64],
     s: &mut DpScratch,
 ) -> bool {
     let n = anchor_chunk.len();
@@ -1526,26 +1371,34 @@ fn chain_dp_int(
     for _ in 0..8 {
         s.q.push(0); s.r.push(0); s.rc.push(u32::MAX); s.tag.push(u32::MAX); s.sc.push(0);
     }
-    if s.ns.len() < band + 1 {
-        s.ns.resize(band + 1, i32::MIN);
-    }
     #[cfg(target_arch = "x86_64")]
     {
         if band <= 32 && std::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 checked at runtime; scratch arrays padded by 8 past n.
             unsafe {
                 dp_chunk_avx2(anchor_chunk, s, past_chain_length, band, a_int, g_int, lin_int,
-                              pointer_vec, score_vec, chain_part);
+                              pointer_vec, score_vec);
             }
             return true;
         }
     }
-    #[cfg(target_arch = "x86_64")]
-    let use_avx2 = false;
 
+    s.ns.resize(n.min(band), i32::MIN);
     let mut lo_q = 0usize;
+    let max_distance = past_chain_length.min(lin_int as u32);
+    let mut peak_score = 0;
+    let mut last_score = 0;
     for i in 0..n {
-        chain_part.push(i);
+        if i > 0 && band > 0 && a_int > 0 && last_score == peak_score
+            && adjacent_zero_gap(&anchor_chunk[i - 1], &anchor_chunk[i], max_distance)
+        {
+            last_score += a_int;
+            peak_score = last_score;
+            s.sc[i] = last_score;
+            score_vec[i] = last_score as f64;
+            pointer_vec[i] = i - 1;
+            continue;
+        }
         let cq = anchor_chunk[i].query_pos;
         while lo_q < i && cq - anchor_chunk[lo_q].query_pos > past_chain_length {
             lo_q += 1;
@@ -1554,25 +1407,6 @@ fn chain_dp_int(
         let w = i - lo;
         let (cqi, cri, crc, ctag) = (s.q[i], s.r[i], s.rc[i], s.tag[i]);
         let sign: i32 = if anchor_chunk[i].reverse_match { -1 } else { 1 };
-        #[cfg(target_arch = "x86_64")]
-        {
-            if use_avx2 {
-                // SAFETY: AVX2 availability checked at runtime; the arrays carry 8 padding entries
-                // past n, so the 8-wide loads from lo never read out of bounds.
-                let (best, best_k) = unsafe {
-                    dp_window_avx2(cqi, cri, crc, ctag, sign, &s.q[lo..], &s.r[lo..], &s.rc[lo..], &s.tag[lo..],
-                                   &s.sc[lo..], w, a_int, g_int, lin_int)
-                };
-                let best_prev_index = if best_k == usize::MAX { i } else { lo + best_k };
-                s.sc[i] = best;
-                score_vec[i] = best as f64;
-                pointer_vec[i] = best_prev_index;
-                if best_prev_index != i {
-                    chain_part.union(i, best_prev_index);
-                }
-                continue;
-            }
-        }
         let qs = &s.q[lo..i];
         let rs = &s.r[lo..i];
         let rcs = &s.rc[lo..i];
@@ -1600,324 +1434,308 @@ fn chain_dp_int(
         let best_prev_index = if best_k == usize::MAX { i } else { lo + best_k };
         s.sc[i] = best;
         score_vec[i] = best as f64;
+        last_score = best;
+        peak_score = peak_score.max(best);
         pointer_vec[i] = best_prev_index;
-        if best_prev_index != i {
-            chain_part.union(i, best_prev_index);
-        }
     }
     true
 }
 
-fn chain_anchors_ani(anchor_chunks: &AnchorChunks, map_params: &MapParams) -> Vec<ChainingResult> {
-    let mut chaining_results = vec![];
+/// Recognize runs where every adjacent extension wins the full DP. In one
+/// increasing-score run the runner-up is at most the previous score minus
+/// its last increment. If the new gap penalty fits that increment, even a
+/// zero-penalty jump from the runner-up cannot beat the adjacent link.
+fn linear_intervals(
+    anchors: &[Anchor], params: &MapParams, past: u32, chunk: usize,
+    intervals: &mut Vec<ChainInterval>,
+) -> bool {
+    let reward = params.anchor_score;
+    if anchors.is_empty() || params.index_chain_band == 0 || reward != 20.0 {
+        return false;
+    }
+    let same_group = |a: &Anchor, b: &Anchor| {
+        a.ref_contig == b.ref_contig && a.reverse_match == b.reverse_match
+            && a.ref_phase == b.ref_phase && a.query_phase == b.query_phase
+    };
+    let mut start = 0;
+    let mut score = 0.0;
+    let mut increment = reward;
+    for i in 1..=anchors.len() {
+        if i < anchors.len() {
+            let (prev, curr) = (&anchors[i - 1], &anchors[i]);
+            let dq = curr.query_pos - prev.query_pos;
+            if dq <= past {
+                if same_group(curr, prev) {
+                    let dr = if curr.reverse_match {
+                        i64::from(prev.ref_pos) - i64::from(curr.ref_pos)
+                    } else {
+                        i64::from(curr.ref_pos) - i64::from(prev.ref_pos)
+                    };
+                    let gap = (dr - i64::from(dq)).abs() as f64;
+                    if dq == 0 || f64::from(dq) > D_MAX_LIN_LENGTH || dr <= 0
+                        || dr as f64 > D_MAX_LIN_LENGTH || gap > params.max_gap_length
+                        || gap >= reward || gap > increment {
+                        return false;
+                    }
+                    increment = reward - gap;
+                    score += increment;
+                    continue;
+                }
+                // A group can restart only after its earlier anchors leave
+                // the candidate window. Otherwise use the full recurrence.
+                let lo = i.saturating_sub(params.index_chain_band);
+                if anchors[lo..i].iter().any(|a| same_group(curr, a)) {
+                    return false;
+                }
+            }
+        }
+        if i - start >= params.min_anchors && score >= params.min_score {
+            let (a, b) = (&anchors[start], &anchors[i - 1]);
+            intervals.push(ChainInterval {
+                interval_on_query: (a.query_pos, b.query_pos),
+                interval_on_ref: (a.ref_pos.min(b.ref_pos), a.ref_pos.max(b.ref_pos)),
+                ref_contig: a.ref_contig as usize, query_contig: a.query_contig as usize,
+                score, num_anchors: i - start, chunk_id: chunk,
+                reverse_chain: a.reverse_match, overlap: 0,
+            });
+        }
+        start = i;
+        score = 0.0;
+        increment = reward;
+    }
+    true
+}
 
-    let num_chunks = anchor_chunks.chunks.len();
+fn chain_intervals<'a>(chunks: impl Iterator<Item = &'a [Anchor]>, map_params: &MapParams) -> Vec<ChainInterval> {
+    let mut intervals = Vec::new();
     let past_chain_length = usize::min(map_params.fragment_length / 2, map_params.bp_chain_band) as u32;
     let mut dp_scratch = DpScratch::default();
+    let mut pointers = Vec::new();
+    let mut scores = Vec::new();
+    let mut roots = Vec::new();
+    let mut best_ends = Vec::new();
 
-    for anchor_chunk in anchor_chunks.chunks.iter() {
-        let mut pointer_vec = vec![0; anchor_chunk.len()];
-        let mut score_vec = vec![0.; anchor_chunk.len()];
-        let mut chain_part = ChainPart::with_capacity(anchor_chunk.len());
-
-        if chain_dp_int(anchor_chunk, map_params, past_chain_length, &mut pointer_vec, &mut score_vec,
-                        &mut chain_part, &mut dp_scratch) {
-            chaining_results.push(ChainingResult {
-                pointer_vec,
-                chain_part,
-                score_vec,
-                num_chunks,
-            });
+    for (chunk_id, anchors) in chunks.enumerate() {
+        if anchors.len() < map_params.min_anchors {
             continue;
         }
-
-        for i in 0..anchor_chunk.len() {
-            chain_part.push(i);
-            let anchor_curr = &anchor_chunk[i];
-            let mut best_score = 0.;
-            let mut best_prev_index = i;
-            for j in (0..i).rev() {
-                let anchor_past = &anchor_chunk[j];
-                if anchor_curr.ref_contig != anchor_past.ref_contig {
-                    continue;
-                }
-                if anchor_curr.query_pos - anchor_past.query_pos > past_chain_length
-                    || i - j > map_params.index_chain_band
-                {
-                    break;
-                }
-//                if anchor_curr.query_contig != anchor_past.query_contig {
-//                    continue;
-//                }
-                if anchor_curr.ref_contig != anchor_past.ref_contig {
-                    continue;
-                }
-
-                let anchor_score = score_anchors(anchor_curr, anchor_past, map_params);
-                if anchor_score == f64::MIN {
-                    continue;
-                }
-                let new_score = anchor_score + score_vec[j];
-                if new_score > best_score {
-                    best_score = new_score;
-                    best_prev_index = j;
-                }
-            }
-            score_vec[i] = best_score;
-            pointer_vec[i] = best_prev_index;
-            if best_prev_index != i {
-                chain_part.union(i, best_prev_index);
+        let before = intervals.len();
+        if linear_intervals(anchors, map_params, past_chain_length, chunk_id, &mut intervals) {
+            continue;
+        }
+        intervals.truncate(before);
+        pointers.resize(anchors.len(), 0);
+        scores.resize(anchors.len(), 0.0);
+        if !chain_dp_int(anchors, map_params, past_chain_length, &mut pointers, &mut scores,
+                         &mut dp_scratch) {
+            chain_dp_float(anchors, map_params, past_chain_length, &mut pointers, &mut scores);
+        }
+        // Every predecessor has already been processed. Attaching a new anchor
+        // to that tree never merges two existing trees.
+        roots.clear();
+        best_ends.clear();
+        for (i, &prev) in pointers.iter().enumerate() {
+            let root = if prev == i { i } else { roots[prev] };
+            roots.push(root);
+            best_ends.push(i);
+            // The partition iterator visited the root first, then its members
+            // newest first. Linked anchors have positive scores, roots score 0.
+            if scores[i] >= scores[best_ends[root]] {
+                best_ends[root] = i;
             }
         }
-
-        chaining_results.push(ChainingResult {
-            pointer_vec,
-            chain_part,
-            score_vec,
-            num_chunks,
-        });
+        for (root, &best) in best_ends.iter().enumerate() {
+            if pointers[root] != root || scores[best] < map_params.min_score {
+                continue;
+            }
+            let mut num_anchors = 1;
+            let mut index = best;
+            while index != root {
+                index = pointers[index];
+                num_anchors += 1;
+            }
+            if num_anchors >= map_params.min_anchors {
+                let first = &anchors[root];
+                let last = &anchors[best];
+                intervals.push(ChainInterval {
+                    interval_on_query: (first.query_pos, last.query_pos),
+                    interval_on_ref: (first.ref_pos.min(last.ref_pos), first.ref_pos.max(last.ref_pos)),
+                    ref_contig: first.ref_contig as usize,
+                    query_contig: first.query_contig as usize,
+                    score: scores[best],
+                    num_anchors,
+                    chunk_id,
+                    reverse_chain: first.reverse_match,
+                    overlap: 0,
+                });
+            }
+        }
     }
-    chaining_results
+    intervals
 }
 
-//fn chain_anchors_global(anchors: &Vec<Anchor>) -> ChainingResult {
-//    let mut pointer_vec = vec![0; anchors.len()];
-//    let mut score_vec = vec![0.; anchors.len()];
-//    let mut chain_part = partition_vec![];
-//    for i in 0..anchors.len() {
-//        chain_part.push(i);
-//        let anchor_curr = &anchors[i];
-//        let mut best_score = 0.;
-//        let mut best_prev_index = i;
-//        for j in (0..i).rev() {
-//            let anchor_past = &anchors[j];
-//            if anchor_curr.query_contig != anchor_past.query_contig {
-//                break;
-//            }
-//            if anchor_curr.query_pos - anchor_past.query_pos > u32::min(FRAGMENT_LENGTH as u32, 2000) {
-//                break;
-//            }
-//            let new_score = score_anchors(anchor_curr, anchor_past) + score_vec[j];
-//            if new_score == f64::MIN {
-//                continue;
-//            }
-//            if new_score > best_score {
-//                best_score = new_score;
-//                best_prev_index = j;
-//            }
-//        }
-//        score_vec[i] = best_score;
-//        pointer_vec[i] = best_prev_index;
-//        if best_prev_index != i {
-//            chain_part.union(i, best_prev_index);
-//        }
-//    }
-//
-//    return ChainingResult {
-//        pointer_vec,
-//        chain_part,
-//        score_vec,
-//        num_chunks: usize::MAX,
-//    };
-//}
-
-fn get_chain_intervals(
-    good_intervals: &mut Vec<ChainInterval>,
-    cr: &ChainingResult,
-    anchors: &Vec<Anchor>,
+fn chain_dp_float(
+    anchor_chunk: &[Anchor],
     map_params: &MapParams,
-    chunk_id: usize,
+    past_chain_length: u32,
+    pointer_vec: &mut [usize],
+    score_vec: &mut [f64],
 ) {
-    for set in cr.chain_part.all_sets() {
-        let mut small_chain = false;
-        let mut first_iter = true;
-        let mut max_score = f64::MIN;
-        let mut best_index = usize::MAX;
-        let mut num_anchors = 1;
-        for (index, _value) in set {
-            if first_iter {
-                if cr.chain_part.len_of_set(index) < map_params.min_anchors {
-                    small_chain = true;
-                    break;
-                }
-                first_iter = false;
+    for i in 0..anchor_chunk.len() {
+        let anchor_curr = &anchor_chunk[i];
+        let mut best_score = 0.;
+        let mut best_prev_index = i;
+        for j in (0..i).rev() {
+            let anchor_past = &anchor_chunk[j];
+            if anchor_curr.ref_contig != anchor_past.ref_contig {
+                continue;
             }
-            if cr.score_vec[index] > max_score {
-                max_score = cr.score_vec[index];
-                best_index = index;
+            if anchor_curr.query_pos - anchor_past.query_pos > past_chain_length
+                || i - j > map_params.index_chain_band
+            {
+                break;
             }
-        }
-        if small_chain {
-            continue;
-        }
 
-        let mut index = best_index;
-        while cr.pointer_vec[index] != index {
-            index = cr.pointer_vec[index];
-            num_anchors += 1;
+            let anchor_score = score_anchors(anchor_curr, anchor_past, map_params);
+            if anchor_score == f64::MIN {
+                continue;
+            }
+            let new_score = anchor_score + score_vec[j];
+            if new_score > best_score {
+                best_score = new_score;
+                best_prev_index = j;
+            }
         }
-        small_chain = num_anchors < map_params.min_anchors;
-        if small_chain || max_score < map_params.min_score {
-            continue;
-        }
-        let smallest_id = index;
-        let largest_id = best_index;
-        let interval_on_query = (
-            anchors[smallest_id].query_pos,
-            anchors[largest_id].query_pos,
-        );
-        let endpoint1 = anchors[smallest_id].ref_pos;
-        let endpoint2 = anchors[largest_id].ref_pos;
-        assert!(anchors[smallest_id].reverse_match == anchors[largest_id].reverse_match);
-        assert!(anchors[smallest_id].ref_contig == anchors[largest_id].ref_contig);
-        let interval_on_ref = (
-            GnPosition::min(endpoint1, endpoint2),
-            GnPosition::max(endpoint1, endpoint2),
-        );
-        let ref_contig = anchors[smallest_id].ref_contig as usize;
-        let query_contig = anchors[smallest_id].query_contig as usize;
-        let chain_interval = ChainInterval {
-            interval_on_query,
-            interval_on_ref,
-            ref_contig,
-            query_contig,
-            score: max_score,
-            num_anchors,
-            chunk_id,
-            reverse_chain: anchors[smallest_id].reverse_match,
-            overlap : 0
-        };
-        good_intervals.push(chain_interval);
+        score_vec[i] = best_score;
+        pointer_vec[i] = best_prev_index;
     }
 }
+
+#[cfg(test)]
+mod chain_tests {
+    use super::*;
+
+    #[test]
+    fn fragment_ranges_keep_long_gaps_and_contig_transitions() {
+        let anchors = [(0, 10), (0, 20), (0, 100), (0, 100), (0, 101), (1, 4)]
+            .iter().map(|&(ctg, pos)| Anchor::new(&(pos, ctg), &(pos, ctg), 0, 0, false)).collect();
+        let coordinates = vec![Cow::Owned(vec![2, 10, 20, 100, 100, 101]), Cow::Owned(vec![1, 4, 25])];
+        let fragments = Fragments::new(anchors, coordinates, 10);
+        let spans: Vec<_> = fragments.chunks.iter().map(|f| f.anchors.clone()).collect();
+        assert_eq!(spans, [0..2, 2..3, 3..4, 4..5, 5..6]);
+        assert_eq!(fragments.seeds(0), [2, 10, 20]);
+        assert!(fragments.seeds(1).is_empty());
+        assert!(fragments.seeds(2).is_empty());
+        assert!(fragments.seeds(3).is_empty());
+        assert_eq!(fragments.seeds(4), [1, 4]);
+    }
+
+    #[test]
+    fn counts_closed_ranges_and_duplicate_seeds_once() {
+        let seeds = [0, 2, 2, 3, 5, 7, 8, 9, 11, u32::MAX];
+        let mut ranges = [(7, 8), (2, 3), (3, 5), (3, 3), (u32::MAX, u32::MAX)];
+        assert_eq!(covered_seed_count(&seeds, &mut ranges), 7);
+        assert_eq!(covered_seed_count(&seeds, &mut []), 0);
+    }
+
+    #[test]
+    fn exact_extension_matches_full_window_scores_and_predecessors() {
+        let mut anchors = Vec::new();
+        for i in 0..80 {
+            let q = i * 100;
+            let reverse = i >= 40;
+            let r = if reverse { 12000 - q } else { q + 500 };
+            anchors.push(Anchor::new(&(r, 0), &(q, 0), 0, 0, reverse));
+            if i % 13 == 6 {
+                // A repeat at the same query position introduces competing paths.
+                anchors.push(Anchor::new(&(r + 7, 0), &(q, 0), 0, 0, reverse));
+            }
+        }
+        for band in [0, 1, 20, 64] {
+            let params = MapParams {
+                index_chain_band: band, anchor_score: 20.0, max_gap_length: 300.0,
+                ..Default::default()
+            };
+            let mut expected = (vec![0; anchors.len()], vec![0.; anchors.len()]);
+            let mut actual = expected.clone();
+            chain_dp_float(&anchors, &params, 2500, &mut expected.0, &mut expected.1);
+            assert!(chain_dp_int(&anchors, &params, 2500, &mut actual.0, &mut actual.1,
+                                 &mut DpScratch::default()));
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn preserves_chain_order_and_selects_newest_tied_endpoint() {
+        // Interleave forward and reverse chains. Both forward endpoints
+        // extend the same predecessor with a one-base gap penalty.
+        let anchors: Vec<_> = [
+            (0, 100, 0), (0, 900, 1), (100, 200, 0), (100, 800, 1),
+            (200, 299, 0), (200, 301, 0), (200, 700, 1),
+        ].iter().map(|&(q, r, contig)| {
+            Anchor::new(&(r, contig), &(q, 0), 0, 0, contig == 1)
+        }).collect();
+        let chunks = AnchorChunks { chunks: vec![vec![], anchors], ..Default::default() };
+        for (band, reward) in [(20, 20.0), (64, 20.0), (20, 20.5)] {
+            let params = MapParams {
+                index_chain_band: band, anchor_score: reward, min_anchors: 3,
+                fragment_length: 20000, bp_chain_band: 2500, max_gap_length: 300.0,
+                ..Default::default()
+            };
+            let chains = chain_intervals(chunks.chunks.iter().map(Vec::as_slice), &params);
+            assert_eq!(chains.len(), 2);
+            assert_eq!(chains[0].interval_on_ref, (100, 301));
+            assert_eq!(chains[0].score, 2.0 * reward - 1.0);
+            assert_eq!(chains[1].interval_on_ref, (700, 900));
+            assert_eq!(chains[1].score, 2.0 * reward);
+            for chain in chains {
+                assert_eq!(chain.chunk_id, 1);
+                assert_eq!(chain.num_anchors, 3);
+            }
+        }
+    }
+}
+
 fn get_nonoverlapping_chains(
-    intervals: &mut Vec<ChainInterval>,
+    intervals: &mut [ChainInterval],
     num_chunks: usize,
-) -> Vec<Vec<ChainInterval>> {
+) -> Vec<SmallVec<[ChainInterval; 1]>> {
     intervals.sort_by(|x, y| y.partial_cmp(x).unwrap());
-    let mut interval_trees = FxHashMap::default();
-    let mut interval_trees_ref = FxHashMap::default();
-    let mut good_non_overlap_intervals = vec![vec![]; num_chunks];
-    let mut bases_added = 0;
-    for (i, int) in intervals.iter().enumerate() {
-        let q_interval = (int.interval_on_query.0)..(int.interval_on_query.1);
-        let r_interval = (int.interval_on_ref.0)..(int.interval_on_ref.1);
-        let interval_tree_r = interval_trees_ref
-            .entry(int.ref_contig)
-            .or_insert(IntervalTree::new());
-        let interval_tree_q = interval_trees
-            .entry(int.query_contig)
-            .or_insert(IntervalTree::new());
-
-        let mut sum_overlaps_ref = 0;
-        let mut sum_overlaps_query = 0;
-        let no_overlap_ref;
-        if interval_tree_r.find(&r_interval).count() == 0 {
-            no_overlap_ref = true
-        } else {
-//            let mut TODO_intervals= vec![];
-            let overlaps = interval_tree_r.find(&r_interval);
-            let mut small_ol = false;
-            for ol in overlaps {
-                let ol_interval: &ChainInterval = &intervals[*ol.data()];
-                let overlap = GnPosition::min(
-                    int.interval_on_ref.1 - ol_interval.interval_on_ref.0,
-                    ol_interval.interval_on_ref.1 - int.interval_on_ref.0,
-                );
-                sum_overlaps_ref += overlap;
-//                TODO_intervals.push(ol_interval.clone());
-                
-            }
-            if (sum_overlaps_ref as f32) < int.ref_range_len() as f32 * OVERLAP_ORTHOLOGOUS_FRACTION {
-                bases_added += int.query_range_len();
-                small_ol = true;
-//                dbg!("ref", TODO_intervals, int);
-            }
-            if small_ol {
-                no_overlap_ref = true;
+    let mut reference_trees = FxHashMap::default();
+    let mut accepted = vec![SmallVec::<[ChainInterval; 1]>::new(); num_chunks];
+    let mut bases_added = 0u64;
+    for interval in intervals.iter() {
+        let (qs, qe) = interval.interval_on_query;
+        let (rs, re) = interval.interval_on_ref;
+        let tree = reference_trees.entry(interval.ref_contig).or_insert_with(IntervalTree::new);
+        let ref_overlap: u32 = tree.find(rs..re).map(|entry| {
+            let &(start, end): &(u32, u32) = entry.data();
+            (re - start).min(end - rs)
+        }).sum();
+        // Chunks partition sorted anchors. The largest query coordinate in an
+        // earlier chunk on this contig is at most this chunk's smallest. Only
+        // intervals accepted in this chunk can overlap a half-open query range.
+        let group = &mut accepted[interval.chunk_id];
+        let query_overlap: u32 = group.iter().map(|prior| {
+            let (start, end) = prior.interval_on_query;
+            if qs < qe && start < end && qs < end && start < qe {
+                (qe - start).min(end - qs)
             } else {
-                no_overlap_ref = false;
+                0
             }
-        }
-
-        let no_overlap_query;
-        if interval_tree_q.find(&q_interval).count() == 0 {
-            no_overlap_query = true;
-        } else {
-            let overlaps = interval_tree_q.find(&q_interval);
-            let mut small_ol = false;
-//            let mut TODO_intervals= vec![];
-            for ol in overlaps {
-                let ol_interval: &ChainInterval = &intervals[*ol.data()];
-                let overlap = GnPosition::min(
-                    int.interval_on_query.1 - ol_interval.interval_on_query.0,
-                    ol_interval.interval_on_query.1 - int.interval_on_query.0,
-                );
-                sum_overlaps_query += overlap;
-//                TODO_intervals.push(ol_interval.clone());
-            }
-
-            if (sum_overlaps_query as f32) < int.query_range_len() as f32 * OVERLAP_ORTHOLOGOUS_FRACTION {
-                bases_added += int.query_range_len();
-                small_ol = true;
-//                dbg!("query", TODO_intervals, int);
-            }
-            if small_ol {
-                no_overlap_query = true;
-            } else {
-                no_overlap_query = false;
-            }
-        }
-        if no_overlap_ref && no_overlap_query {
-            //
-
-            interval_tree_q.insert(q_interval, i);
-            interval_tree_r.insert(r_interval, i);
-            let mut cloned_int = int.clone();
-            cloned_int.overlap = sum_overlaps_query;
-            good_non_overlap_intervals[int.chunk_id].push(int.clone());
+        }).sum();
+        let fits = |overlap: u32, length: u32| {
+            overlap == 0 || (overlap as f32) < length as f32 * OVERLAP_ORTHOLOGOUS_FRACTION
+        };
+        let ref_ok = fits(ref_overlap, re - rs);
+        let query_ok = fits(query_overlap, qe - qs);
+        if ref_ok && ref_overlap > 0 { bases_added += u64::from(qe - qs); }
+        if query_ok && query_overlap > 0 { bases_added += u64::from(qe - qs); }
+        if ref_ok && query_ok {
+            tree.insert(rs..re, (rs, re));
+            group.push(interval.clone());
         }
     }
     trace!("Bases rescued by small overlapping orthologous threshold: {}", bases_added);
-    //good_non_overlap_intervals.sort_by(|x, y| y.partial_cmp(&x).unwrap());
-    good_non_overlap_intervals
+    accepted
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

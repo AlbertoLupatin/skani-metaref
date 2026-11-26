@@ -158,22 +158,44 @@ pub fn screen_refs(
     if query_sketch.marker_seeds.len() < 20 && rescue_small{
         return (0..ref_sketches.len()).collect();
     }
-    for marker in query_sketch.marker_seeds.iter() {
-        if kmer_to_sketch.contains_key(marker) {
-            for sketch_id in kmer_to_sketch[marker].iter() {
-                let count = count_hash_map.entry(sketch_id).or_insert(0);
-                *count += 1;
+    let k = if sketch_params.use_aa { K_MARKER_AA } else { K_MARKER_DNA };
+    let cutoff = identity.powi(k as i32);
+    // With a tiny screening threshold the existing strict comparison is
+    // count > 1 for every reference (min_cardinality <= query cardinality).
+    // Stop counting a reference at two. Closely related blocks often finish
+    // before most of the query's marker posting lists need to be read.
+    if ref_sketches.len() >= 32 && cutoff * (query_sketch.marker_seeds.len() as f64) < 2.0 {
+        let mut counts = vec![0u8; ref_sketches.len()];
+        let mut seen = FxHashMap::default();
+        let mut passed = 0;
+        for marker in &query_sketch.marker_seeds {
+            if let Some(ids) = kmer_to_sketch.get(marker) {
+                for id in ids {
+                    let count = &mut counts[*id as usize];
+                    match *count {
+                        0 => {
+                            // Preserve the original hash-map insertion order:
+                            // equal-ANI hits can be printed in this order.
+                            seen.insert(*id, ());
+                            *count = 1;
+                        }
+                        1 => { *count = 2; passed += 1; }
+                        _ => {}
+                    }
+                }
+                if passed == counts.len() { break; }
+            }
+        }
+        return seen.keys().filter(|&&id| counts[id as usize] == 2).map(|&id| id as usize).collect();
+    }
+
+    for marker in &query_sketch.marker_seeds {
+        if let Some(ids) = kmer_to_sketch.get(marker) {
+            for sketch_id in ids {
+                *count_hash_map.entry(sketch_id).or_insert(0) += 1;
             }
         }
     }
-    //Use fixed K value for AA markers, but flexible ones for DNA because saturation less of an
-    //issue.
-    let k = if sketch_params.use_aa {
-        K_MARKER_AA
-    } else {
-        K_MARKER_DNA
-    };
-    let cutoff = identity.powi(k as i32);
     let ret = count_hash_map
         .iter()
         .filter(|x| {

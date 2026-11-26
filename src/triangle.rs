@@ -1,4 +1,5 @@
 use crate::chain;
+use crate::indexed_seeds::{Core, IndexedSeeds};
 use crate::file_io;
 use crate::params::*;
 use crate::regression;
@@ -48,10 +49,9 @@ pub fn triangle(command_params: CommandParams, mut sketch_params: SketchParams) 
         std::process::exit(1)
     }
     let kmer_to_sketch = screen::kmer_to_sketch_from_refs(&ref_sketches);
-    // MetaRef patch: see dist.rs -- k-mer tables flattened once per sketch, maps dropped.
+    let core = Core::new(&ref_sketches);
     let mut ref_sketches = ref_sketches;
-    let flats: Vec<chain::FlatSeeds> = ref_sketches.par_iter().map(chain::FlatSeeds::from_sketch).collect();
-    for s in ref_sketches.iter_mut() { s.kmer_seeds_k = None; }
+    let indexes: Vec<_> = ref_sketches.par_iter_mut().map(|s| IndexedSeeds::take_from_sketch(s, &core)).collect();
     let ref_sketches = ref_sketches;
     let counter: Mutex<usize> = Mutex::new(0);
     let first: Mutex<bool> = Mutex::new(true);
@@ -95,7 +95,7 @@ pub fn triangle(command_params: CommandParams, mut sketch_params: SketchParams) 
                         &model_opt 
                     );
                     let ref_sketch_j = &ref_sketches[j];
-                    let ani_res = chain::chain_seeds_flat(ref_sketch_i, ref_sketch_j, &flats[i], &flats[j], map_params);
+                    let ani_res = chain::chain_seeds_indexed(ref_sketch_i, ref_sketch_j, &indexes[i], &indexes[j], map_params);
                     if ani_res.ani > 0.1 {
                         let mut locked = anis.lock().unwrap();
                         let mapi = locked.entry(i).or_insert(FxHashMap::default());
