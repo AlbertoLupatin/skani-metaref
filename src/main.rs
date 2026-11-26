@@ -123,6 +123,11 @@ fn main() {
             )
         .subcommand(
             SubCommand::with_name(params::DIST_STRING)
+                .arg(
+                    Arg::new("reference-tiling")
+                        .long("reference-tiling")
+                        .help("Reuse cached reference data across queries at higher thread counts."),
+                )
             .about("Compute ANI for queries against references fasta files or pre-computed sketch files.\nUsage: skani dist query.fa ref1.fa ref2.fa ... or use -q/--ql and -r/--rl options.")
                 .arg(
                     Arg::new("t")
@@ -608,7 +613,9 @@ fn main() {
     } else if command_params.mode == params::Mode::Search {
         search::search(command_params);
     } else if command_params.mode == params::Mode::Dist {
-        dist::dist(command_params, sketch_params);
+        let reference_tiling = matches.subcommand_matches(params::DIST_STRING)
+            .unwrap().is_present("reference-tiling");
+        dist::dist_with_reference_tiling(command_params, sketch_params, reference_tiling);
     } else if command_params.mode == params::Mode::Triangle {
         triangle::triangle(command_params, sketch_params);
     }

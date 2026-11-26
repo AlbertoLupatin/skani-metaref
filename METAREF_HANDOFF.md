@@ -73,9 +73,52 @@ All 22 tests passed. The format comparison matched 23,021 raw pair results acros
 mixed-format lists and confidence intervals. Both binaries read the flat nucleotide files produced
 by the other on the 64 × 80 sample. `search` returned the same 576 rows from either sketch folder.
 
+## CPU efficiency and lane sizing
+
+`dist` groups four queries and compares them in reference order to reuse cached seed indexes.
+Each tile restores the original candidate order before the TSV is ranked, including equal-ANI
+hits with a result limit. This is automatic at one or two skani threads when the block has
+multiple queries and at least 32 references. The `--reference-tiling` option enables it at
+higher thread counts. Chaining also pre-orients reference coordinates so its AVX2 and scalar
+integer loops can use fewer instructions per predecessor.
+
+Local results against `714af33` are medians of five alternating runs with cores pinned on the AMD
+EPYC VM. The pipeline used flat sketches and `pigz -1 -p 1` within the same CPU allocation.
+
+| Block | Pipeline CPU seconds at 1 core | Pipeline CPU seconds at 2 cores |
+| --- | ---: | ---: |
+| 48 × 96, collinear | 1.311 → 1.226 | 1.300 → 1.218 |
+| 64 × 80, fragmented with inverted marker index | 1.598 → 1.484 | 1.588 → 1.539 |
+| 48 × 96, indel-heavy | 1.403 → 1.308 | 1.350 → 1.275 |
+
+All 22 tests passed. The 24,566 unrounded pair results matched bit for bit, including confidence
+intervals, `triangle`, and tied output capped with `-n`.
+
+On the same two cores, the optimized build finished two simultaneous one-thread jobs in
+1.550 s using 2.872 CPU-seconds. Two sequential two-thread jobs took 1.521 s and used 2.933
+CPU-seconds. Each schedule processed the same 9,728 pairs, and times are medians of four runs.
+
+Under a 100-core allocation, compare three 32-thread lanes with two 48-thread lanes. With one
+compression thread per lane, these use budgets of 99 and 98 cores respectively. The previous
+thread scaling measurements favor the three-lane split if the jobs scale independently. Core
+and NUMA placement, available RAM and shared memory bandwidth determine which split has higher
+actual queue throughput. Use `pigz -1 -p 1` to include compression in the lane budget.
+
+To compare the two scheduling paths with the same release binary on a real block:
+
+```bash
+PIGZ_THREADS=1 PIGZ_LEVEL=1 CANDIDATE_REFERENCE_TILING=1 \
+  scripts/bench_metaref_dist.sh /path/to/skani /path/to/skani \
+  /path/to/query.list /path/to/ref.list 32 256
+```
+
+Record the CPU model and available instruction sets, cores per NUMA node, shared caches, and
+the job's allowed CPUs. Compare total pairs per CPU-second and per wall second at the same
+allocation.
+
 ## Next steps
 
-1. Run the included benchmark on an allocated cluster compute node, starting with a representative large SGB and the production thread count. Use the handoff build at `70eaaac` as the baseline to measure the follow-up optimization. Use absolute binary paths and run where relative sketch paths resolve. The final argument caps each list independently using evenly spaced entries. The script runs each binary once with `pigz`, compares the full TSV header and row multiset, and prints pipeline wall time and skani peak RSS.
+1. Run the included benchmark on an allocated cluster compute node, starting with a representative large SGB and the production thread count. Use the handoff build at `70eaaac` as the baseline to measure the follow-up optimization. Use absolute binary paths and run where relative sketch paths resolve. The final argument caps each list independently using evenly spaced entries. The script runs each binary once with `pigz`, compares the full TSV header and row multiset, and reports wall time, CPU time and skani peak RSS.
 
    ```bash
    scripts/bench_metaref_dist.sh /path/to/handoff/skani /path/to/candidate/skani \

@@ -8,6 +8,8 @@ Usage: $0 BASELINE CANDIDATE QUERY_LIST REF_LIST THREADS [SAMPLE_SIZE]
 Run from the directory where relative assembly or sketch paths resolve.
 Each list is capped at SAMPLE_SIZE evenly spaced entries (default 256).
 Runs each binary once with output piped through pigz -c.
+Set PIGZ_THREADS and PIGZ_LEVEL to use the same compression settings for both builds.
+Set CANDIDATE_REFERENCE_TILING=1 to pass --reference-tiling to the candidate.
 Requires pigz and GNU time (default /usr/bin/time, override with GNU_TIME).
 USAGE
 }
@@ -30,8 +32,19 @@ ref_list=$4
 threads=$5
 sample_size=${6-256}
 gnu_time=${GNU_TIME:-/usr/bin/time}
+candidate_tiling=${CANDIDATE_REFERENCE_TILING:-0}
 [[ $threads =~ ^[1-9][0-9]*$ ]] || fail 'THREADS must be a positive integer.'
 [[ $sample_size =~ ^[1-9][0-9]*$ ]] || fail 'SAMPLE_SIZE must be a positive integer.'
+[[ $candidate_tiling == 0 || $candidate_tiling == 1 ]] || fail 'CANDIDATE_REFERENCE_TILING must be 0 or 1.'
+pigz_args=()
+if [[ -n ${PIGZ_THREADS:-} ]]; then
+    [[ $PIGZ_THREADS =~ ^[1-9][0-9]*$ ]] || fail 'PIGZ_THREADS must be a positive integer.'
+    pigz_args+=(-p "$PIGZ_THREADS")
+fi
+if [[ -n ${PIGZ_LEVEL:-} ]]; then
+    [[ $PIGZ_LEVEL =~ ^[1-9]$ ]] || fail 'PIGZ_LEVEL must be an integer from 1 to 9.'
+    pigz_args+=("-$PIGZ_LEVEL")
+fi
 for executable in "$baseline" "$candidate" "$gnu_time" pigz; do
     command -v -- "$executable" >/dev/null || fail "Executable unavailable: $executable"
 done
@@ -62,20 +75,26 @@ sample_list() {
 }
 
 run_one() {
-    local label=$1 binary=$2 pipeline_wall dist_wall peak_rss
-    if ! "$gnu_time" -f '%e' -o "$scratch/$label.pipeline.time" \
+    local label=$1 binary=$2 tiling=$3 pipeline_wall dist_wall peak_rss
+    local pipeline_user pipeline_system dist_user dist_system
+    if ! "$gnu_time" -f '%e %U %S' -o "$scratch/$label.pipeline.time" \
         bash -o pipefail -c '
-            "$1" -f "%e %M" -o "$2.dist.time" \
-                "$3" dist -t "$4" -s 0.01 --min-af 0 --ql "$5" --rl "$6" \
-                2> "$2.log" | pigz -c > "$2.tsv.gz"
+            skani_args=()
+            if [[ $7 == 1 ]]; then skani_args+=(--reference-tiling); fi
+            "$1" -f "%e %M %U %S" -o "$2.dist.time" \
+                "$3" dist -t "$4" -s 0.01 --min-af 0 --ql "$5" --rl "$6" "${skani_args[@]}" \
+                2> "$2.log" | pigz -c "${@:8}" > "$2.tsv.gz"
         ' bash "$gnu_time" "$scratch/$label" "$binary" "$threads" \
-        "$scratch/query.list" "$scratch/ref.list"; then
+        "$scratch/query.list" "$scratch/ref.list" "$tiling" "${pigz_args[@]}"; then
         [[ ! -f $scratch/$label.log ]] || cat -- "$scratch/$label.log" >&2
         fail "$label skani/pigz pipeline failed."
     fi
-    read -r pipeline_wall < "$scratch/$label.pipeline.time"
-    read -r dist_wall peak_rss < "$scratch/$label.dist.time"
-    printf '%s\t%s\t%s\t%s\n' "$label" "$pipeline_wall" "$dist_wall" "$peak_rss"
+    read -r pipeline_wall pipeline_user pipeline_system < "$scratch/$label.pipeline.time"
+    read -r dist_wall peak_rss dist_user dist_system < "$scratch/$label.dist.time"
+    awk -v label="$label" -v wall="$pipeline_wall" -v dist="$dist_wall" -v rss="$peak_rss" \
+        -v user_secs="$pipeline_user" -v sys_secs="$pipeline_system" \
+        -v skani_user="$dist_user" -v skani_system="$dist_system" \
+        'BEGIN { printf "%s\t%s\t%s\t%s\t%.2f\t%.2f\n", label, wall, dist, rss, user_secs + sys_secs, skani_user + skani_system }'
 }
 
 sort_result() {
@@ -93,9 +112,9 @@ sample_list "$ref_list" "$scratch/ref.list"
 printf 'Sampled %s queries and %s references. skani uses %s threads.\n' \
     "$(awk 'END {print NR}' "$scratch/query.list")" \
     "$(awk 'END {print NR}' "$scratch/ref.list")" "$threads"
-printf 'build\tpipeline_wall_s\tdist_wall_s\tdist_peak_rss_kib\n'
-run_one baseline "$baseline"
-run_one candidate "$candidate"
+printf 'build\tpipeline_wall_s\tdist_wall_s\tdist_peak_rss_kib\tpipeline_cpu_s\tdist_cpu_s\n'
+run_one baseline "$baseline" 0
+run_one candidate "$candidate" "$candidate_tiling"
 
 sort_result baseline
 sort_result candidate

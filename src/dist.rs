@@ -9,7 +9,17 @@ use log::*;
 use rayon::prelude::*;
 use std::time::Instant;
 
-pub fn dist(command_params: CommandParams, mut sketch_params: SketchParams) {
+const QUERIES_PER_TILE: usize = 4;
+
+pub fn dist(command_params: CommandParams, sketch_params: SketchParams) {
+    dist_with_reference_tiling(command_params, sketch_params, false);
+}
+
+pub fn dist_with_reference_tiling(
+    command_params: CommandParams,
+    mut sketch_params: SketchParams,
+    reference_tiling: bool,
+) {
     let ref_sketches;
     let query_params;
     let query_sketches;
@@ -96,25 +106,68 @@ pub fn dist(command_params: CommandParams, mut sketch_params: SketchParams) {
     let query_indexes = IndexedSeeds::from_block(&mut query_sketches, &core, query_flat);
     let ref_sketches = ref_sketches;
     let query_sketches = query_sketches;
+    let threads = rayon::current_num_threads();
     info!("Generating sketch time: {}", now.elapsed().as_secs_f32());
     let now = Instant::now();
-    let compare_query = |&j: &usize| {
+    let compare_pair = |j: usize, i: usize| {
         let query = &query_sketches[j];
-        let compare = |i: usize| {
-            let reference = &ref_sketches[i];
-            let params = chain::map_params_from_sketch(reference, sketch_params.use_aa, &command_params, &model_opt);
-            let hit = chain::chain_seeds_indexed(reference, query, &ref_indexes[i], &query_indexes[j], params);
-            (hit.ani > 0.1).then_some(hit)
-        };
+        let reference = &ref_sketches[i];
+        let params = chain::map_params_from_sketch(reference, sketch_params.use_aa, &command_params, &model_opt);
+        let hit = chain::chain_seeds_indexed(reference, query, &ref_indexes[i], &query_indexes[j], params);
+        (hit.ani > 0.1).then_some(hit)
+    };
+    let passes_screen = |j: usize, i: usize| {
+        screen::check_markers_quickly(&query_sketches[j], &ref_sketches[i], screen_val, command_params.rescue_small)
+    };
+    let indexed_candidates = |j: usize| {
+        screen::screen_refs(screen_val, &kmer_to_sketch, &query_sketches[j], &sketch_params,
+                            &ref_sketches, command_params.rescue_small)
+    };
+    let compare_query = |&j: &usize| {
+        let compare = |i| compare_pair(j, i);
         if command_params.screen {
-            screen::screen_refs(screen_val, &kmer_to_sketch, query, &sketch_params,
-                                &ref_sketches, command_params.rescue_small)
-                .into_par_iter().filter_map(compare).collect::<Vec<_>>()
+            indexed_candidates(j).into_par_iter().filter_map(compare).collect::<Vec<_>>()
         } else {
-            (0..ref_sketches.len()).into_par_iter().filter(|&i| {
-                screen::check_markers_quickly(query, &ref_sketches[i], screen_val, command_params.rescue_small)
-            }).filter_map(compare).collect()
+            (0..ref_sketches.len()).into_par_iter().filter(|&i| passes_screen(j, i))
+                .filter_map(compare).collect()
         }
+    };
+    let compare_in_tiles = |queries: &[usize]| {
+        let mut hits = Vec::new();
+        let mut jobs = Vec::new();
+        let mut ranked_hits = Vec::new();
+        for queries in queries.chunks(QUERIES_PER_TILE) {
+            jobs.clear();
+            for &j in queries {
+                let mut add = |i| jobs.push((i, j, jobs.len()));
+                if command_params.screen {
+                    indexed_candidates(j).into_iter().for_each(add);
+                } else {
+                    for i in (0..ref_sketches.len()).filter(|&i| passes_screen(j, i)) {
+                        add(i);
+                    }
+                }
+            }
+            // Reuse a reference's cache lines across queries. Restore the
+            // original candidate order for ties before ranking the output.
+            jobs.sort_unstable_by_key(|&(reference, _, _)| reference);
+            ranked_hits.resize_with(jobs.len(), || None);
+            if threads == 1 {
+                for &(i, j, rank) in &jobs {
+                    ranked_hits[rank] = compare_pair(j, i);
+                }
+            } else {
+                let min_jobs = (jobs.len() / threads.saturating_mul(2)).clamp(1, QUERIES_PER_TILE * 4);
+                let results: Vec<_> = jobs.par_iter().with_min_len(min_jobs)
+                    .filter_map(|&(i, j, rank)| compare_pair(j, i).map(|hit| (rank, hit)))
+                    .collect();
+                for (rank, hit) in results {
+                    ranked_hits[rank] = Some(hit);
+                }
+            }
+            hits.extend(ranked_hits.drain(..).flatten());
+        }
+        hits
     };
 
     // The writer ranks hits by query-contig name within each original flush
@@ -122,7 +175,10 @@ pub fn dist(command_params: CommandParams, mut sketch_params: SketchParams) {
     // early, keeping equal names together even when they come from different files.
     let mut append = false;
     let queries: Vec<_> = (0..query_sketches.len()).collect();
-    let window = rayon::current_num_threads();
+    let use_query_batch = (threads <= 2 || reference_tiling)
+        && ref_sketches.len() >= 32
+        && query_sketches.len() > 1;
+    let window = if use_query_batch { threads.max(QUERIES_PER_TILE) } else { threads };
     let mut processed = 0;
     for block in queries.chunks(INTERMEDIATE_WRITE_COUNT) {
         let mut order = block.to_vec();
@@ -134,7 +190,11 @@ pub fn dist(command_params: CommandParams, mut sketch_params: SketchParams) {
                 == query_sketches[remaining[end - 1]].contigs.first() {
                 end += 1;
             }
-            let hits: Vec<_> = remaining[..end].par_iter().map(compare_query).flatten_iter().collect();
+            let hits: Vec<_> = if use_query_batch {
+                compare_in_tiles(&remaining[..end])
+            } else {
+                remaining[..end].par_iter().map(compare_query).flatten_iter().collect()
+            };
             file_io::write_query_ref_list(&hits, &command_params.out_file_name, command_params.max_results,
                 sketch_params.use_aa, command_params.est_ci, command_params.detailed_out, append);
             append = true;

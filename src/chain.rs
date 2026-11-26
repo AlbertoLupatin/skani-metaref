@@ -1183,6 +1183,9 @@ unsafe fn dp_chunk_avx2(anchor_chunk: &[Anchor], s: &mut DpScratch, past_chain_l
     let n = anchor_chunk.len();
     let v_a = _mm256_set1_epi32(a_int);
     let v_g = _mm256_set1_epi32(g_int);
+    // A single lane comparison enforces both limits on the query distance.
+    let max_distance = past_chain_length.min(lin_int as u32);
+    let v_query_limit = _mm256_set1_epi32(max_distance as i32);
     let v_lin = _mm256_set1_epi32(lin_int);
     let v_zero = _mm256_setzero_si256();
     let v_min = _mm256_set1_epi32(i32::MIN);
@@ -1191,11 +1194,7 @@ unsafe fn dp_chunk_avx2(anchor_chunk: &[Anchor], s: &mut DpScratch, past_chain_l
     let r_ptr = s.r.as_ptr();
     let rc_ptr = s.rc.as_ptr();
     let tag_ptr = s.tag.as_ptr();
-    // past_chain_length as a lane condition: with one query contig sorted by query_pos, the original
-    // window [lo, i) is exactly the j in [i - band, i) with q_i - q_j <= past_chain_length (monotone).
-    let v_pcl = _mm256_set1_epi32(past_chain_length as i32);
     let mut nsv: [__m256i; 4] = [v_min; 4];
-    let max_distance = past_chain_length.min(lin_int as u32);
     let mut peak_score = 0;
     let mut last_score = 0;
     for i in 0..n {
@@ -1215,7 +1214,6 @@ unsafe fn dp_chunk_avx2(anchor_chunk: &[Anchor], s: &mut DpScratch, past_chain_l
         let v_cr = _mm256_set1_epi32(*r_ptr.add(i));
         let v_crc = _mm256_set1_epi32(*rc_ptr.add(i) as i32);
         let v_ctag = _mm256_set1_epi32(*tag_ptr.add(i) as i32);
-        let v_sign = _mm256_set1_epi32(if anchor_chunk[i].reverse_match { -1 } else { 1 });
         let v_w = _mm256_set1_epi32(w as i32);
         let blocks = (w + 7) / 8;
         let mut v_max = v_min;
@@ -1228,13 +1226,11 @@ unsafe fn dp_chunk_avx2(anchor_chunk: &[Anchor], s: &mut DpScratch, past_chain_l
             let tg = _mm256_loadu_si256(tag_ptr.add(o) as *const __m256i);
             let sc = _mm256_loadu_si256(sc_ptr.add(o) as *const __m256i);
             let dq = _mm256_sub_epi32(v_cq, q);
-            let dr = _mm256_mullo_epi32(v_sign, _mm256_sub_epi32(v_cr, r));
+            let dr = _mm256_sub_epi32(v_cr, r);
             let gap = _mm256_abs_epi32(_mm256_sub_epi32(dr, dq));
             let mut valid = _mm256_and_si256(_mm256_cmpeq_epi32(rc, v_crc), _mm256_cmpeq_epi32(tg, v_ctag));
-            valid = _mm256_andnot_si256(_mm256_cmpeq_epi32(r, v_cr), valid);
             valid = _mm256_andnot_si256(_mm256_cmpeq_epi32(q, v_cq), valid);
-            valid = _mm256_andnot_si256(_mm256_cmpgt_epi32(dq, v_lin), valid);
-            valid = _mm256_andnot_si256(_mm256_cmpgt_epi32(dq, v_pcl), valid);
+            valid = _mm256_andnot_si256(_mm256_cmpgt_epi32(dq, v_query_limit), valid);
             valid = _mm256_andnot_si256(_mm256_cmpgt_epi32(dr, v_lin), valid);
             valid = _mm256_and_si256(_mm256_cmpgt_epi32(dr, v_zero), valid);
             valid = _mm256_andnot_si256(_mm256_cmpgt_epi32(gap, v_g), valid);
@@ -1329,7 +1325,10 @@ fn chain_dp_int(
     s.q.clear(); s.r.clear(); s.rc.clear(); s.tag.clear(); s.sc.clear();
     for a in anchor_chunk.iter() {
         s.q.push(a.query_pos as i32);
-        s.r.push(a.ref_pos as i32);
+        // Orient reference positions once. Every valid predecessor has the
+        // same strand, so each distance is now one subtraction.
+        let ref_pos = a.ref_pos as i32;
+        s.r.push(if a.reverse_match { -ref_pos } else { ref_pos });
         s.rc.push(a.ref_contig);
         s.tag.push(((a.ref_phase as u32) << 16) | ((a.query_phase as u32) << 8) | (a.reverse_match as u32));
     }
@@ -1368,13 +1367,12 @@ fn chain_dp_int(
             continue;
         }
         let cq = anchor_chunk[i].query_pos;
-        while lo_q < i && cq - anchor_chunk[lo_q].query_pos > past_chain_length {
+        while lo_q < i && cq - anchor_chunk[lo_q].query_pos > max_distance {
             lo_q += 1;
         }
         let lo = usize::max(lo_q, i.saturating_sub(band));
         let w = i - lo;
         let (cqi, cri, crc, ctag) = (s.q[i], s.r[i], s.rc[i], s.tag[i]);
-        let sign: i32 = if anchor_chunk[i].reverse_match { -1 } else { 1 };
         let qs = &s.q[lo..i];
         let rs = &s.r[lo..i];
         let rcs = &s.rc[lo..i];
@@ -1383,10 +1381,10 @@ fn chain_dp_int(
         let ns = &mut s.ns[..w];
         for k in 0..w {
             let dq = cqi.wrapping_sub(qs[k]);
-            let dr = sign.wrapping_mul(cri.wrapping_sub(rs[k]));
+            let dr = cri.wrapping_sub(rs[k]);
             let gap = dr.wrapping_sub(dq).wrapping_abs();
-            let valid = (rcs[k] == crc) & (tags[k] == ctag) & (rs[k] != cri) & (qs[k] != cqi)
-                & (dq <= lin_int) & (dr <= lin_int) & (dr > 0) & (gap <= g_int);
+            let valid = (rcs[k] == crc) & (tags[k] == ctag) & (qs[k] != cqi)
+                & (dr <= lin_int) & (dr > 0) & (gap <= g_int);
             let v = a_int.wrapping_sub(gap).wrapping_add(scs[k]);
             ns[k] = if valid { v } else { i32::MIN };
         }
@@ -1624,12 +1622,14 @@ mod chain_tests {
                 index_chain_band: band, anchor_score: 20.0, max_gap_length: 300.0,
                 ..Default::default()
             };
-            let mut expected = (vec![0; anchors.len()], vec![0.; anchors.len()]);
-            let mut actual = expected.clone();
-            chain_dp_float(&anchors, &params, 2500, &mut expected.0, &mut expected.1);
-            assert!(chain_dp_int(&anchors, &params, 2500, &mut actual.0, &mut actual.1,
-                                 &mut DpScratch::default()));
-            assert_eq!(actual, expected);
+            for past in [2500, 8000] {
+                let mut expected = (vec![0; anchors.len()], vec![0.; anchors.len()]);
+                let mut actual = expected.clone();
+                chain_dp_float(&anchors, &params, past, &mut expected.0, &mut expected.1);
+                assert!(chain_dp_int(&anchors, &params, past, &mut actual.0, &mut actual.1,
+                                     &mut DpScratch::default()));
+                assert_eq!(actual, expected);
+            }
         }
     }
 
