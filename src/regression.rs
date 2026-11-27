@@ -27,38 +27,43 @@ pub fn get_model(c: usize, learned_ani: bool) -> Option<GBDT>{
     model
 }
 
-pub fn predict_from_ani_res(ani_res: &mut AniEstResult, model: &GBDT) {
-    if ani_res.ani > 0.9  && ani_res.total_bases_covered > TOTAL_BASES_REGRESS_CUTOFF as GnPosition{
-        let data;
-        if ani_res.quant_50_contig_len_r > ani_res.quant_50_contig_len_q {
-            data = Data::new_test_data(
-                vec![
-                    ani_res.ani * 100.,
-                    ani_res.std,
-                    ani_res.quant_90_contig_len_r,
-                    ani_res.quant_90_contig_len_q,
-                    ani_res.avg_chain_int_len as f32,
-                ],
-                None,
-            );
-        } else {
-            data = Data::new_test_data(
-                vec![
-                    ani_res.ani * 100.,
-                    ani_res.std,
-                    ani_res.quant_90_contig_len_q,
-                    ani_res.quant_90_contig_len_r,
-                    ani_res.avg_chain_int_len as f32,
-                ],
-                None,
-            );
-        }
-        let pred_ani_res = model.predict(&vec![data])[0];
-        //dbg!(ani_res.ani_res*100., pred_ani_res);
-        if pred_ani_res < 100. {
-            ani_res.ci_upper = (ani_res.ci_upper - ani_res.ani) + pred_ani_res / 100.;
-            ani_res.ci_lower = (ani_res.ci_lower - ani_res.ani) + pred_ani_res / 100.;
-            ani_res.ani = pred_ani_res / 100.;
+fn prediction_data(result: &AniEstResult) -> Option<Data> {
+    if !(result.ani > 0.9 && result.total_bases_covered > TOTAL_BASES_REGRESS_CUTOFF as GnPosition) {
+        return None;
+    }
+    let (first, second) = if result.quant_50_contig_len_r > result.quant_50_contig_len_q {
+        (result.quant_90_contig_len_r, result.quant_90_contig_len_q)
+    } else {
+        (result.quant_90_contig_len_q, result.quant_90_contig_len_r)
+    };
+    Some(Data::new_test_data(
+        vec![result.ani * 100., result.std, first, second, result.avg_chain_int_len as f32],
+        None,
+    ))
+}
+
+fn apply_prediction(result: &mut AniEstResult, prediction: f32) {
+    if prediction < 100. {
+        let ani = prediction / 100.;
+        result.ci_upper = (result.ci_upper - result.ani) + ani;
+        result.ci_lower = (result.ci_lower - result.ani) + ani;
+        result.ani = ani;
+    }
+}
+
+pub fn predict_from_ani_res(result: &mut AniEstResult, model: &GBDT) {
+    if let Some(data) = prediction_data(result) {
+        apply_prediction(result, model.predict(&vec![data])[0]);
+    }
+}
+
+pub(crate) fn predict_row<'a>(results: impl Iterator<Item = &'a mut AniEstResult>, model: &GBDT) {
+    let (targets, data): (Vec<_>, Vec<_>) = results.filter_map(|result| {
+        prediction_data(result).map(|features| (result, features))
+    }).unzip();
+    if !data.is_empty() {
+        for (result, prediction) in targets.into_iter().zip(model.predict(&data)) {
+            apply_prediction(result, prediction);
         }
     }
 }

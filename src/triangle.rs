@@ -50,9 +50,9 @@ pub fn triangle(command_params: CommandParams, mut sketch_params: SketchParams) 
     let kmer_to_sketch = screen::kmer_to_sketch_from_refs(&ref_sketches);
     // MetaRef patch: see dist.rs -- k-mer tables flattened once per sketch, maps dropped.
     let mut ref_sketches = ref_sketches;
-    let flats: Vec<chain::FlatSeeds> = ref_sketches.par_iter().map(chain::FlatSeeds::from_sketch).collect();
-    for s in ref_sketches.iter_mut() { s.kmer_seeds_k = None; }
+    let flats: Vec<chain::FlatSeeds> = ref_sketches.par_iter_mut().map(chain::FlatSeeds::take_from_sketch).collect();
     let ref_sketches = ref_sketches;
+    let matrix_rows = Mutex::new(vec![FxHashMap::default(); if command_params.sparse { 0 } else { ref_sketches.len() }]);
     let counter: Mutex<usize> = Mutex::new(0);
     let first: Mutex<bool> = Mutex::new(true);
 
@@ -69,40 +69,49 @@ pub fn triangle(command_params: CommandParams, mut sketch_params: SketchParams) 
     }
 
     (0..ref_sketches.len() - 1)
-        .collect::<Vec<usize>>()
         .into_par_iter()
         .for_each(|i| {
             let ref_sketch_i = &ref_sketches[i];
-            let screened_refs = screen::screen_refs(
-                screen_val,
-                &kmer_to_sketch,
-                ref_sketch_i,
-                &sketch_params,
-                &ref_sketches,
-                command_params.rescue_small
-            );
+            let screened_refs = if command_params.sparse {
+                // Preserve the existing sparse row emission order.
+                screen::screen_refs(
+                    screen_val, &kmer_to_sketch, ref_sketch_i, &sketch_params,
+                    &ref_sketches, command_params.rescue_small,
+                ).into_iter().filter(|&j| j > i).collect()
+            } else {
+                screen::screen_triangle_row(
+                    screen_val, &kmer_to_sketch, &ref_sketches, i,
+                    sketch_params.use_aa, command_params.rescue_small,
+                )
+            };
             debug!(
                 "{} has {} refs passing screening.",
                 ref_sketch_i.file_name,
                 screened_refs.len()
             );
-            screened_refs.into_par_iter().for_each(|j| {
-                if j > i {
-                    let map_params = chain::map_params_from_sketch(
-                        ref_sketch_i,
-                        sketch_params.use_aa,
-                        &command_params,
-                        &model_opt 
-                    );
-                    let ref_sketch_j = &ref_sketches[j];
-                    let ani_res = chain::chain_seeds_flat(ref_sketch_i, ref_sketch_j, &flats[i], &flats[j], map_params);
-                    if ani_res.ani > 0.1 {
-                        let mut locked = anis.lock().unwrap();
-                        let mapi = locked.entry(i).or_insert(FxHashMap::default());
-                        mapi.insert(j, ani_res);
-                    }
+            let map_params = chain::map_params_from_sketch(
+                ref_sketch_i, sketch_params.use_aa, &command_params, &None,
+            );
+            let mut row: Vec<_> = screened_refs.into_par_iter().filter_map(|j| {
+                let result = chain::chain_seeds_impl(
+                    ref_sketch_i, &ref_sketches[j], Some((&flats[i], &flats[j])), map_params, command_params.sparse,
+                );
+                (result.ani > 0.1).then_some((j, result))
+            }).collect();
+            if let Some(model) = &model_opt {
+                regression::predict_row(row.iter_mut().map(|(_, result)| result), model);
+                row.retain(|(_, result)| result.ani > 0.1);
+            }
+            if !command_params.sparse {
+                let cells = row.into_iter().map(|(col, hit)| (col, MatrixCell::from(&hit))).collect();
+                matrix_rows.lock().unwrap()[i] = cells;
+            } else if !row.is_empty() {
+                let mut entries = FxHashMap::default();
+                for (j, result) in row {
+                    entries.insert(j, result);
                 }
-            });
+                anis.lock().unwrap().insert(i, entries);
+            }
 
             let c;
             {
@@ -152,15 +161,15 @@ pub fn triangle(command_params: CommandParams, mut sketch_params: SketchParams) 
             !*first.lock().unwrap(),
         );
     } else {
-        file_io::write_phyllip_matrix(
-            &anis,
+        let rows = matrix_rows.into_inner().unwrap();
+        file_io::write_matrix(
             &ref_sketches,
             &command_params.out_file_name,
             command_params.individual_contig_r,
             command_params.full_matrix,
             command_params.diagonal,
-            sketch_params.use_aa,
             command_params.distance,
+            |i, j| rows[i].get(&j).copied(),
         );
     }
     info!("ANI triangle time: {}", now.elapsed().as_secs_f32());

@@ -71,7 +71,7 @@ pub enum Mode {
     Search,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub struct MapParams<'a> {
     pub fragment_length: usize,
     pub max_gap_length: f64,

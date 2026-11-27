@@ -92,67 +92,44 @@ pub fn dist(command_params: CommandParams, mut sketch_params: SketchParams) {
     // afterwards; nothing in this command reads them again.
     let mut ref_sketches = ref_sketches;
     let mut query_sketches = query_sketches;
-    let ref_flats: Vec<chain::FlatSeeds> = ref_sketches.par_iter().map(chain::FlatSeeds::from_sketch).collect();
-    let query_flats: Vec<chain::FlatSeeds> = query_sketches.par_iter().map(chain::FlatSeeds::from_sketch).collect();
-    for s in ref_sketches.iter_mut() { s.kmer_seeds_k = None; }
-    for s in query_sketches.iter_mut() { s.kmer_seeds_k = None; }
+    let ref_flats: Vec<chain::FlatSeeds> = ref_sketches.par_iter_mut().map(chain::FlatSeeds::take_from_sketch).collect();
+    let query_flats: Vec<chain::FlatSeeds> = query_sketches.par_iter_mut().map(chain::FlatSeeds::take_from_sketch).collect();
     let ref_sketches = ref_sketches;
     let query_sketches = query_sketches;
     info!("Generating sketch time: {}", now.elapsed().as_secs_f32());
     let now = Instant::now();
-    let js = (0..query_sketches.len())
-        .into_iter()
-        .collect::<Vec<usize>>();
+    let map_params: Vec<_> = ref_sketches.iter().map(|sketch| {
+        chain::map_params_from_sketch(sketch, sketch_params.use_aa, &command_params, &None)
+    }).collect();
     let anis: Mutex<Vec<AniEstResult>> = Mutex::new(vec![]);
     let counter: Mutex<usize> = Mutex::new(0);
     let first_write: Mutex<bool> = Mutex::new(true);
-    js.into_par_iter().for_each(|j| {
+    (0..query_sketches.len()).into_par_iter().for_each(|j| {
         let query_sketch = &query_sketches[j];
-        if !command_params.screen {
-            let is = (0..ref_sketches.len()).into_iter().collect::<Vec<usize>>();
-            is.into_par_iter().for_each(|i| {
-                let ref_sketch = &ref_sketches[i];
-                let passed_screen =
-                    screen::check_markers_quickly(query_sketch, ref_sketch, screen_val, command_params.rescue_small);
-                if passed_screen {
-                    let map_params = chain::map_params_from_sketch(
-                        ref_sketch,
-                        sketch_params.use_aa,
-                        &command_params,
-                        &model_opt,
-                    );
-                    let ani_res;
-                    ani_res = chain::chain_seeds_flat(ref_sketch, query_sketch, &ref_flats[i], &query_flats[j], map_params);
-                    if ani_res.ani > 0.1 {
-                        let mut locked = anis.lock().unwrap();
-                        locked.push(ani_res);
-                    }
-                }
-            });
-        } else {
-            let refs_passing_screen_table = screen::screen_refs(
-                screen_val,
-                &kmer_to_sketch,
-                query_sketch,
-                &sketch_params,
-                &ref_sketches,
-                command_params.rescue_small
+        let compare = |i: usize| {
+            let result = chain::chain_seeds_flat(
+                &ref_sketches[i], query_sketch, &ref_flats[i], &query_flats[j], map_params[i],
             );
-            refs_passing_screen_table.into_par_iter().for_each(|i| {
-                let ref_sketch = &ref_sketches[i];
-                let map_params = chain::map_params_from_sketch(
-                    ref_sketch,
-                    sketch_params.use_aa,
-                    &command_params,
-                    &model_opt
-                );
-                let ani_res = chain::chain_seeds_flat(ref_sketch, query_sketch, &ref_flats[i], &query_flats[j], map_params);
-                if ani_res.ani > 0.1{
-                    let mut locked = anis.lock().unwrap();
-                    locked.push(ani_res);
-                }
-            });
+            (result.ani > 0.1).then_some(result)
+        };
+        let mut row: Vec<_> = if command_params.screen {
+            screen::screen_refs(
+                screen_val, &kmer_to_sketch, query_sketch, &sketch_params,
+                &ref_sketches, command_params.rescue_small,
+            ).into_par_iter().filter_map(compare).collect()
+        } else {
+            (0..ref_sketches.len()).into_par_iter().filter(|&i| {
+                screen::check_markers_quickly(
+                    query_sketch, &ref_sketches[i], screen_val, command_params.rescue_small,
+                )
+            }).filter_map(compare).collect()
+        };
+        // Only ANI > 0.9 can be adjusted, so the early > 0.1 filter is safe.
+        if let Some(model) = &model_opt {
+            regression::predict_row(row.iter_mut(), model);
+            row.retain(|result| result.ani > 0.1);
         }
+        anis.lock().unwrap().extend(row);
         let c;
         {
             let mut locked = counter.lock().unwrap();

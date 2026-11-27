@@ -187,6 +187,39 @@ pub fn screen_refs(
         .collect();
     ret
 }
+/// Candidate columns in a dense triangle row. Posting lists are ordered by sketch index.
+pub(crate) fn screen_triangle_row(
+    identity: f64,
+    index: &KmerToSketch,
+    sketches: &[Sketch],
+    row: usize,
+    use_aa: bool,
+    rescue_small: bool,
+) -> Vec<usize> {
+    let first = row + 1;
+    let markers = &sketches[row].marker_seeds;
+    if markers.len() < 20 && rescue_small {
+        return (first..sketches.len()).collect();
+    }
+    let mut counts = vec![0usize; sketches.len() - first];
+    for marker in markers {
+        if let Some(postings) = index.get(marker) {
+            let start = postings.partition_point(|&col| (col as usize) < first);
+            for &col in &postings[start..] {
+                counts[col as usize - first] += 1;
+            }
+        }
+    }
+    let k = if use_aa { K_MARKER_AA } else { K_MARKER_DNA };
+    let cutoff = identity.powi(k as i32);
+    counts.into_iter().enumerate().filter_map(|(offset, count)| {
+        let col = first + offset;
+        let size = markers.len().min(sketches[col].marker_seeds.len());
+        let threshold = ((cutoff * size as f64) as usize).max(1);
+        (count > threshold).then_some(col)
+    }).collect()
+}
+
 pub fn kmer_to_sketch_from_refs(ref_sketches: &Vec<Sketch>) -> KmerToSketch {
 //    let max_size: usize = ref_sketches.iter().map(|x| x.marker_seeds.len()).sum::<usize>();
     let mut ret = KmerToSketch::default();

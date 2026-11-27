@@ -424,6 +424,23 @@ pub struct AniEstResult{
 }
 
 
+#[derive(Clone, Copy)]
+pub(crate) struct MatrixCell {
+    pub ani: f32,
+    pub ref_af: f32,
+    pub query_af: f32,
+}
+
+impl From<&AniEstResult> for MatrixCell {
+    fn from(result: &AniEstResult) -> Self {
+        Self {
+            ani: result.ani,
+            ref_af: result.align_fraction_ref,
+            query_af: result.align_fraction_query,
+        }
+    }
+}
+
 /// Drop-in for the `partitions` crate's PartitionVec<usize> as skani uses it (push, union,
 /// all_sets, len_of_set), reproducing its algorithm step for step (MetaRef patch): union = find both
 /// roots, swap their circular `link`s, then union by rank (Less: first under second; Equal: first
