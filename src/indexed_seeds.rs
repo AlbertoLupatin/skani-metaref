@@ -14,11 +14,12 @@ const EMPTY: u32 = u32::MAX;
 
 // Number common k-mers in genomic order so related queries walk nearby
 // reference slots. Unrepresented keys always use the exact overflow lookup.
-pub(crate) struct Core(FxHashMap<SeedBits, u32>);
+pub(crate) struct Core(FxHashMap<SeedBits, u32>, std::sync::Arc<Vec<SeedBits>>);
 
 impl Core {
     pub(crate) fn new(sketches: &[Sketch], flat_indexes: &[Option<FlatIndex>]) -> Self {
         let mut ids = FxHashMap::default();
+        let mut keys: Vec<SeedBits> = Vec::new();
         let sample_count = sketches.len().min(8);
         let mut samples: Vec<_> = (0..sample_count)
             .filter_map(|i| {
@@ -44,21 +45,53 @@ impl Core {
             };
             coords.sort_unstable();
             for (_, _, key) in coords {
-                if ids.len() >= capacity { return Self(ids); }
+                if ids.len() >= capacity { return Self(ids, std::sync::Arc::new(keys)); }
                 let next = ids.len() as u32;
-                ids.entry(key).or_insert(next);
+                if let std::collections::hash_map::Entry::Vacant(v) = ids.entry(key) {
+                    v.insert(next);
+                    keys.push(key);
+                }
             }
         }
-        Self(ids)
+        Self(ids, std::sync::Arc::new(keys))
     }
 }
 
+// 16 bytes. `kc` is the core id when the key has one, else the key itself (the key of an id is recovered
+// from the shared `Core` table). `meta` packs the seed's occurrence count (saturating at 2^22 - 1, far
+// above any repeat band), phase, strand and whether `kc` is an id.
 #[derive(Clone)]
 struct QuerySeed {
-    key: SeedBits,
-    core: u32,
-    position: SeedPosition,
-    count: u32,
+    kc: u32,
+    pos: GnPosition,
+    contig: u32,
+    meta: u32,
+}
+
+const COUNT_MASK: u32 = (1 << 22) - 1;
+const HAS_ID: u32 = 1 << 31;
+const CANON: u32 = 1 << 30;
+
+impl QuerySeed {
+    fn new(key: SeedBits, id: u32, position: &SeedPosition, count: usize) -> Self {
+        let (kc, id_flag) = if id != EMPTY { (id, HAS_ID) } else { (key, 0) };
+        QuerySeed {
+            kc,
+            pos: position.pos,
+            contig: position.contig_index,
+            meta: (count.min(COUNT_MASK as usize) as u32)
+                | ((position.phase as u32) << 22)
+                | if position.canonical { CANON } else { 0 }
+                | id_flag,
+        }
+    }
+    #[inline] fn count(&self) -> usize { (self.meta & COUNT_MASK) as usize }
+    #[inline] fn phase(&self) -> u8 { ((self.meta >> 22) & 0xff) as u8 }
+    #[inline] fn canonical(&self) -> bool { self.meta & CANON != 0 }
+    #[inline] fn core_id(&self) -> u32 { if self.meta & HAS_ID != 0 { self.kc } else { EMPTY } }
+    #[inline] fn key(&self, table: &[SeedBits]) -> SeedBits {
+        if self.meta & HAS_ID != 0 { table[self.kc as usize] } else { self.kc }
+    }
 }
 
 pub(crate) struct IndexedSeeds {
@@ -72,6 +105,7 @@ pub(crate) struct IndexedSeeds {
     ordered: Vec<QuerySeed>,
     coordinates: Vec<Vec<GnPosition>>,
     unique: usize,
+    core_keys: std::sync::Arc<Vec<SeedBits>>,
 }
 
 impl IndexedSeeds {
@@ -119,6 +153,7 @@ impl IndexedSeeds {
             coordinates: vec![Vec::new(); sketch.contigs.len()],
             ordered: Vec::with_capacity(position_count),
             unique,
+            core_keys: core.1.clone(),
         };
         let mut add_seed = |key, positions: SmallVec<[SeedPosition; SMALL_VEC_SIZE]>| {
             let count = positions.len() as u32;
@@ -140,7 +175,7 @@ impl IndexedSeeds {
             } else {
                 index.fallback.insert(key, (value, tag));
             }
-            index.ordered.extend(positions.into_iter().map(|position| QuerySeed { key, core: id, position, count }));
+            index.ordered.extend(positions.iter().map(|position| QuerySeed::new(key, id, position, count as usize)));
         };
         if let Some(flat) = flat {
             for (key, positions) in flat.runs() {
@@ -151,13 +186,13 @@ impl IndexedSeeds {
                 add_seed(key, positions);
             }
         }
-        index.ordered.sort_unstable_by_key(|s| (s.position.contig_index, s.position.pos));
+        index.ordered.sort_unstable_by_key(|s| (s.contig, s.pos));
         for seed in &index.ordered {
-            let coords = &mut index.coordinates[seed.position.contig_index as usize];
-            if coords.last() == Some(&seed.position.pos) {
+            let coords = &mut index.coordinates[seed.contig as usize];
+            if coords.last() == Some(&seed.pos) {
                 index.distinct_coordinates = false;
             }
-            coords.push(seed.position.pos);
+            coords.push(seed.pos);
         }
         index
     }
@@ -172,13 +207,13 @@ impl IndexedSeeds {
         let mut group = 0;
         let mut last = None;
         for (i, seed) in query.ordered.iter().enumerate() {
-            if seed.count as usize > band { rejected.push(i); continue; }
-            let (value, tag) = if !self.core.is_empty() && seed.core != EMPTY {
-                self.core[seed.core as usize]
+            if seed.count() > band { rejected.push(i); continue; }
+            let (value, tag) = if !self.core.is_empty() && seed.core_id() != EMPTY {
+                self.core[seed.core_id() as usize]
             } else {
-                self.fallback.get(&seed.key).copied().unwrap_or((0, EMPTY))
+                self.fallback.get(&seed.key(&query.core_keys)).copied().unwrap_or((0, EMPTY))
             };
-            let q = &seed.position;
+            let q = SeedPosition { pos: seed.pos, canonical: seed.canonical(), contig_index: seed.contig, phase: seed.phase() };
             if tag == EMPTY {
                 continue;
             }
@@ -186,7 +221,7 @@ impl IndexedSeeds {
                 rejected.push(i);
                 continue;
             }
-            if let Some(keys) = &mut debug_hits { keys.insert(seed.key); }
+            if let Some(keys) = &mut debug_hits { keys.insert(seed.key(&query.core_keys)); }
             let coord = (q.contig_index, q.pos);
             if !query.distinct_coordinates && last != Some(coord) {
                 if anchors.len() - group > 1 { anchors[group..].sort_unstable(); }
