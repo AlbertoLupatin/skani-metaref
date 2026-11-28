@@ -5,8 +5,8 @@ export LC_ALL=C
 usage() {
     cat <<'USAGE'
 Usage:
-  benchmark_cuda.sh [--stage chain|lookup|both] [--stock STOCK] [--cpu-only] CANDIDATE THREADS PIGZ_THREADS OUTPUT dist QUERY_LIST REF_LIST
-  benchmark_cuda.sh [--stage chain|lookup|both] [--stock STOCK] [--cpu-only] CANDIDATE THREADS PIGZ_THREADS OUTPUT triangle INPUT_LIST
+  benchmark_cuda.sh [--stage chain|lookup|both|tiled] [--stock STOCK] [--cpu-only] CANDIDATE THREADS PIGZ_THREADS OUTPUT dist QUERY_LIST REF_LIST
+  benchmark_cuda.sh [--stage chain|lookup|both|tiled] [--stock STOCK] [--cpu-only] CANDIDATE THREADS PIGZ_THREADS OUTPUT triangle INPUT_LIST
 
 CANDIDATE is the CUDA-enabled skani path or command. --stage overrides
 SKANI_GPU_STAGE, which defaults to chain. --stock adds an unmodified skani
@@ -28,7 +28,7 @@ while (( $# )); do
     case $1 in
         --cpu-only) cpu_only=1; shift ;;
         --stage)
-            (( $# > 1 )) || die '--stage requires chain, lookup, or both.'
+            (( $# > 1 )) || die '--stage requires chain, lookup, both, or tiled.'
             stage=$2
             shift 2
             ;;
@@ -54,7 +54,7 @@ resolve_binary() {
 }
 
 case $stage in
-    chain|lookup|both) ;;
+    chain|lookup|both|tiled) ;;
     *) die "Unknown CUDA stage: $stage" ;;
 esac
 
@@ -112,11 +112,22 @@ fi
 (( nominal_pairs > 0 )) || die 'The input lists must provide at least one comparison.'
 
 report=$run_dir/timings.tsv
-printf 'run\tgpu_stage\telapsed_seconds\tnominal_pairs\tnominal_pairs_per_second\tcuda_lookups\tcuda_chain_chunks\n' > "$report"
+timing_fields=(
+    run gpu_stage elapsed_seconds nominal_pairs nominal_pairs_per_second
+    cuda_lookups cuda_chain_chunks
+    cuda_tile_lookup_launches cuda_tile_lookup_multipair_launches
+    cuda_tile_lookup_query_keys cuda_tile_lookup_hits cuda_tile_lookup_sketch_arrays
+    cuda_tile_chain_launches cuda_tile_chain_multipair_launches
+)
+write_timing_row() {
+    local IFS=$'\t'
+    printf '%s\n' "$*"
+}
+write_timing_row "${timing_fields[@]}" > "$report"
 
 read_gpu_counter() {
     local label=$1 log=$2 counter_line
-    if ! counter_line=$(grep -E "^skani: CUDA $label completed: [0-9]+$" "$log"); then
+    if ! counter_line=$(grep -E "^skani: CUDA $label: [0-9]+$" "$log"); then
         cat -- "$log" >&2
         die "Missing CUDA counter: $label"
     fi
@@ -124,7 +135,9 @@ read_gpu_counter() {
 }
 
 run_skani() {
-    local label=$1 binary=$2 enable_gpu=$3 elapsed lookups=0 chunks=0 gpu_stage=-
+    local label=$1 binary=$2 enable_gpu=$3 elapsed rate lookups=0 chunks=0 gpu_stage=-
+    local lookup_launches=0 lookup_multipair=0 query_keys=0 hits=0 sketch_arrays=0
+    local chain_launches=0 chain_multipair=0
     local dir=$run_dir/$label
     mkdir -- "$dir"
     printf 'Running %s\n' "$label" >&2
@@ -140,8 +153,8 @@ run_skani() {
     fi
     if [[ $label == gpu ]]; then
         gpu_stage=$stage
-        lookups=$(read_gpu_counter 'k-mer lookups' "$dir/skani.log")
-        chunks=$(read_gpu_counter 'chaining chunks' "$dir/skani.log")
+        lookups=$(read_gpu_counter 'k-mer lookups completed' "$dir/skani.log")
+        chunks=$(read_gpu_counter 'chaining chunks completed' "$dir/skani.log")
         if [[ $stage != chain && $lookups == 0 ]]; then
             die "GPU stage $stage completed no CUDA lookups."
         fi
@@ -151,13 +164,30 @@ run_skani() {
         if [[ ( $stage == chain && $lookups != 0 ) || ( $stage == lookup && $chunks != 0 ) ]]; then
             die "CUDA counters do not match the selected GPU stage: $stage"
         fi
+        if [[ $stage == tiled ]]; then
+            lookup_launches=$(read_gpu_counter 'tiled lookup launches completed' "$dir/skani.log")
+            lookup_multipair=$(read_gpu_counter 'tiled lookup multipair launches completed' "$dir/skani.log")
+            query_keys=$(read_gpu_counter 'tiled lookup query keys processed' "$dir/skani.log")
+            hits=$(read_gpu_counter 'tiled lookup hits returned' "$dir/skani.log")
+            sketch_arrays=$(read_gpu_counter 'tiled lookup sketch arrays uploaded' "$dir/skani.log")
+            chain_launches=$(read_gpu_counter 'tiled chaining launches completed' "$dir/skani.log")
+            chain_multipair=$(read_gpu_counter 'tiled chaining multipair launches completed' "$dir/skani.log")
+            if (( lookup_multipair == 0 || chain_multipair == 0 )); then
+                die 'Tiled mode requires a completed multipair launch for both lookup and chaining.'
+            fi
+            if (( lookup_multipair > lookup_launches || chain_multipair > chain_launches || hits > query_keys
+                  || sketch_arrays < lookup_launches || sketch_arrays > 2 * lookups )); then
+                die 'Tiled GPU counters are inconsistent.'
+            fi
+        fi
     fi
     read -r elapsed < "$dir/elapsed.txt"
-    awk -v run="$label" -v stage="$gpu_stage" -v seconds="$elapsed" \
-        -v pairs="$nominal_pairs" -v lookups="$lookups" -v chunks="$chunks" 'BEGIN {
-        rate = (seconds > 0) ? sprintf("%.2f", pairs / seconds) : "NA";
-        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", run, stage, seconds, pairs, rate, lookups, chunks;
-    }' | tee -a "$report"
+    rate=$(awk -v seconds="$elapsed" -v pairs="$nominal_pairs" 'BEGIN {
+        print (seconds > 0) ? sprintf("%.2f", pairs / seconds) : "NA";
+    }')
+    write_timing_row "$label" "$gpu_stage" "$elapsed" "$nominal_pairs" "$rate" "$lookups" "$chunks" \
+        "$lookup_launches" "$lookup_multipair" "$query_keys" "$hits" "$sketch_arrays" "$chain_launches" "$chain_multipair" \
+        | tee -a "$report"
 }
 
 canonicalize() {

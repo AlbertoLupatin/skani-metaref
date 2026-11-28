@@ -625,5 +625,6 @@ fn main() {
         let (lookups, chained_chunks) = skani::chain::cuda_counts();
         eprintln!("skani: CUDA k-mer lookups completed: {}", lookups);
         eprintln!("skani: CUDA chaining chunks completed: {}", chained_chunks);
+        skani::chain::print_cuda_tiled_counts();
     }
 }

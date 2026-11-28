@@ -24,23 +24,27 @@ static cudaError_t reserve(DeviceBuffer &buffer, size_t bytes) {
     return status;
 }
 
+static __device__ uint32_t lookup_key(const uint32_t *reference, uint32_t reference_count,
+                                      uint32_t key) {
+    uint32_t first = 0;
+    uint32_t last = reference_count;
+    while (first < last) {
+        uint32_t mid = first + (last - first) / 2;
+        if (reference[mid] < key) {
+            first = mid + 1;
+        } else {
+            last = mid;
+        }
+    }
+    return first < reference_count && reference[first] == key ? first : UINT32_MAX;
+}
+
 static __global__ void lookup(const uint32_t *reference, uint32_t reference_count,
                               const uint32_t *query, size_t query_count, uint32_t *matches) {
     size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     size_t step = static_cast<size_t>(gridDim.x) * blockDim.x;
     for (; index < query_count; index += step) {
-        uint32_t key = query[index];
-        uint32_t first = 0;
-        uint32_t last = reference_count;
-        while (first < last) {
-            uint32_t mid = first + (last - first) / 2;
-            if (reference[mid] < key) {
-                first = mid + 1;
-            } else {
-                last = mid;
-            }
-        }
-        matches[index] = first < reference_count && reference[first] == key ? first : UINT32_MAX;
+        matches[index] = lookup_key(reference, reference_count, query[index]);
     }
 }
 
@@ -67,6 +71,106 @@ struct ChainStep {
 constexpr unsigned warp_size = 32;
 constexpr unsigned full_warp = UINT32_MAX;
 constexpr unsigned max_blocks = 65535;
+
+struct TileLookupWork {
+    uint32_t reference_start;
+    uint32_t reference_count;
+    uint32_t query_start;
+    uint32_t query_count;
+    uint32_t query_index;
+    uint32_t staging_start;
+};
+
+struct SeedMatch {
+    uint32_t query_index;
+    uint32_t reference_index;
+};
+
+enum TileBuffer { TILE_KEYS, TILE_WORK, TILE_STAGING, TILE_COUNTS, TILE_PREFIX, TILE_HITS };
+
+constexpr unsigned tile_threads = 256;
+constexpr unsigned tile_warps = tile_threads / warp_size;
+
+static __device__ uint32_t warp_prefix(const uint32_t *warp_totals, unsigned end) {
+    uint32_t total = 0;
+    for (unsigned warp = 0; warp < end; ++warp) {
+        total += warp_totals[warp];
+    }
+    return total;
+}
+
+static __global__ void lookup_tile(const uint32_t *keys, const TileLookupWork *work, size_t work_count,
+                                   SeedMatch *staging, uint32_t *counts) {
+    __shared__ uint32_t warp_totals[tile_warps];
+    unsigned lane = threadIdx.x % warp_size;
+    unsigned warp = threadIdx.x / warp_size;
+    for (size_t index = blockIdx.x; index < work_count; index += gridDim.x) {
+        TileLookupWork item = work[index];
+        uint32_t reference_index = UINT32_MAX;
+        if (threadIdx.x < item.query_count) {
+            reference_index = lookup_key(keys + item.reference_start, item.reference_count,
+                                         keys[item.query_start + threadIdx.x]);
+        }
+        bool hit = reference_index != UINT32_MAX;
+        unsigned mask = __ballot_sync(full_warp, hit);
+        if (lane == 0) {
+            warp_totals[warp] = __popc(mask);
+        }
+        __syncthreads();
+        if (hit) {
+            uint32_t before_lane = __popc(mask & ((1u << lane) - 1u));
+            uint32_t output = item.staging_start + warp_prefix(warp_totals, warp) + before_lane;
+            staging[output] = {item.query_index + threadIdx.x, reference_index};
+        }
+        if (threadIdx.x == 0) {
+            counts[index] = warp_prefix(warp_totals, tile_warps);
+        }
+        __syncthreads();
+    }
+}
+
+// A tile contains at most a few thousand work items. One cooperative block
+// can scan their counts while preserving the order of all pairs and keys.
+static __global__ void lookup_tile_prefix(const uint32_t *counts, size_t work_count, uint32_t *prefix) {
+    __shared__ uint32_t warp_totals[tile_warps];
+    unsigned lane = threadIdx.x % warp_size;
+    unsigned warp = threadIdx.x / warp_size;
+    uint32_t total = 0;
+    for (size_t base = 0; base < work_count; base += tile_threads) {
+        size_t index = base + threadIdx.x;
+        uint32_t count = index < work_count ? counts[index] : 0;
+        uint32_t scan = count;
+        for (unsigned distance = 1; distance < warp_size; distance *= 2) {
+            uint32_t previous = __shfl_up_sync(full_warp, scan, distance);
+            if (lane >= distance) {
+                scan += previous;
+            }
+        }
+        if (lane == warp_size - 1) {
+            warp_totals[warp] = scan;
+        }
+        __syncthreads();
+        if (index < work_count) {
+            prefix[index] = total + warp_prefix(warp_totals, warp) + scan - count;
+        }
+        total += warp_prefix(warp_totals, tile_warps);
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        prefix[work_count] = total;
+    }
+}
+
+static __global__ void lookup_tile_scatter(const TileLookupWork *work, size_t work_count,
+                                           const SeedMatch *staging, const uint32_t *prefix,
+                                           SeedMatch *hits) {
+    for (size_t index = blockIdx.x; index < work_count; index += gridDim.x) {
+        uint32_t output = prefix[index];
+        if (threadIdx.x < prefix[index + 1] - output) {
+            hits[output + threadIdx.x] = staging[work[index].staging_start + threadIdx.x];
+        }
+    }
+}
 
 static __device__ int warp_max(int score) {
 #if __CUDA_ARCH__ >= 800
@@ -152,7 +256,9 @@ extern "C" int skani_cuda_probe() {
     cudaFuncAttributes attributes;
     cudaError_t status = cudaFuncGetAttributes(&attributes, lookup);
     if (status != cudaSuccess) return status;
-    return cudaFuncGetAttributes(&attributes, chain);
+    status = cudaFuncGetAttributes(&attributes, chain);
+    if (status != cudaSuccess) return status;
+    return cudaFuncGetAttributes(&attributes, lookup_tile);
 }
 
 extern "C" const char *skani_cuda_error_string(int status) {
@@ -226,4 +332,47 @@ extern "C" int skani_cuda_chain(DeviceBuffer *buffers, ChainConfig config, const
     status = cudaGetLastError();
     if (status != cudaSuccess) return status;
     return cudaMemcpy(steps, buffers[2].data, result_size, cudaMemcpyDeviceToHost);
+}
+
+extern "C" int skani_cuda_lookup_tile(DeviceBuffer *buffers, const uint32_t *keys, size_t key_count,
+                                     const TileLookupWork *work, size_t work_count, size_t query_count,
+                                     uint32_t *prefix) {
+    const size_t key_bytes = key_count * sizeof(uint32_t);
+    const size_t work_bytes = work_count * sizeof(TileLookupWork);
+    const size_t hit_bytes = query_count * sizeof(SeedMatch);
+    const size_t count_bytes = work_count * sizeof(uint32_t);
+    const size_t prefix_bytes = (work_count + 1) * sizeof(uint32_t);
+    const size_t sizes[] = {key_bytes, work_bytes, hit_bytes, count_bytes, prefix_bytes, hit_bytes};
+    for (size_t index = 0; index < sizeof(sizes) / sizeof(sizes[0]); ++index) {
+        cudaError_t status = reserve(buffers[index], sizes[index]);
+        if (status != cudaSuccess) return status;
+    }
+
+    cudaError_t status = cudaMemcpy(buffers[TILE_KEYS].data, keys, key_bytes, cudaMemcpyHostToDevice);
+    if (status != cudaSuccess) return status;
+    status = cudaMemcpy(buffers[TILE_WORK].data, work, work_bytes, cudaMemcpyHostToDevice);
+    if (status != cudaSuccess) return status;
+
+    const auto *device_keys = static_cast<const uint32_t *>(buffers[TILE_KEYS].data);
+    const auto *device_work = static_cast<const TileLookupWork *>(buffers[TILE_WORK].data);
+    auto *staging = static_cast<SeedMatch *>(buffers[TILE_STAGING].data);
+    auto *counts = static_cast<uint32_t *>(buffers[TILE_COUNTS].data);
+    auto *device_prefix = static_cast<uint32_t *>(buffers[TILE_PREFIX].data);
+    auto *hits = static_cast<SeedMatch *>(buffers[TILE_HITS].data);
+    unsigned blocks = work_count < max_blocks ? static_cast<unsigned>(work_count) : max_blocks;
+
+    lookup_tile<<<blocks, tile_threads>>>(device_keys, device_work, work_count, staging, counts);
+    status = cudaGetLastError();
+    if (status != cudaSuccess) return status;
+    lookup_tile_prefix<<<1, tile_threads>>>(counts, work_count, device_prefix);
+    status = cudaGetLastError();
+    if (status != cudaSuccess) return status;
+    lookup_tile_scatter<<<blocks, tile_threads>>>(device_work, work_count, staging, device_prefix, hits);
+    status = cudaGetLastError();
+    if (status != cudaSuccess) return status;
+    return cudaMemcpy(prefix, device_prefix, prefix_bytes, cudaMemcpyDeviceToHost);
+}
+
+extern "C" int skani_cuda_lookup_tile_copy(DeviceBuffer *buffers, SeedMatch *hits, size_t hit_count) {
+    return cudaMemcpy(hits, buffers[TILE_HITS].data, hit_count * sizeof(SeedMatch), cudaMemcpyDeviceToHost);
 }

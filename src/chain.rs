@@ -8,6 +8,12 @@ use fxhash::FxHashMap;
 use log::*;
 use partitions::*;
 use std::mem;
+
+#[cfg(feature = "cuda")]
+#[path = "tiled.rs"]
+mod tiled;
+#[cfg(feature = "cuda")]
+pub(crate) use tiled::{for_each_candidate_window, TiledPair, TiledPairs, QUERY_WINDOW_SIZE};
 extern crate interval;
 use gcollections::ops::set::*;
 use interval::interval_set::*;
@@ -150,6 +156,7 @@ enum CudaStage {
     Chain,
     Lookup,
     Both,
+    Tiled,
 }
 
 #[cfg(any(feature = "cli", feature = "cuda"))]
@@ -163,7 +170,8 @@ fn cuda_stage() -> Result<Option<CudaStage>, String> {
             Ok("chain") | Err(std::env::VarError::NotPresent) => CudaStage::Chain,
             Ok("lookup") => CudaStage::Lookup,
             Ok("both") => CudaStage::Both,
-            _ => return Err("SKANI_GPU_STAGE must be chain, lookup, or both".into()),
+            Ok("tiled") => CudaStage::Tiled,
+            _ => return Err("SKANI_GPU_STAGE must be chain, lookup, both, or tiled".into()),
         };
         Ok(Some(stage))
     })
@@ -192,6 +200,21 @@ static CUDA_CHAINS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 pub fn cuda_counts() -> (usize, usize) {
     use std::sync::atomic::Ordering::Relaxed;
     (CUDA_LOOKUPS.load(Relaxed), CUDA_CHAINS.load(Relaxed))
+}
+
+#[cfg(feature = "cuda")]
+pub(crate) fn tiled_cuda_enabled() -> bool {
+    matches!(
+        cuda_stage().unwrap_or_else(|err| panic!("{}", err)),
+        Some(CudaStage::Tiled)
+    )
+}
+
+#[cfg(all(feature = "cli", feature = "cuda"))]
+pub fn print_cuda_tiled_counts() {
+    if tiled_cuda_enabled() {
+        tiled::print_counts();
+    }
 }
 
 pub fn chain_seeds(
@@ -241,11 +264,23 @@ fn chain_seeds_impl(
     mut timer: Option<crate::profile::PairTimer<'_>>,
 ) -> AniEstResult {
     let (anchor_chunks, switched) =
-        get_anchors(ref_sketch, query_sketch, flats, &map_params, timer.as_mut());
+        get_anchors(ref_sketch, query_sketch, flats, &map_params, timer.as_mut(), None);
     if let Some(timer) = &mut timer {
         timer.anchors_finished(anchor_chunks.chunks.iter().map(Vec::len));
     }
     let chain_results = chain_anchors_ani(&anchor_chunks, &map_params, flats.is_some());
+    finish_ani(ref_sketch, query_sketch, &anchor_chunks, switched, map_params, chain_results, timer)
+}
+
+fn finish_ani(
+    ref_sketch: &Sketch,
+    query_sketch: &Sketch,
+    anchor_chunks: &AnchorChunks,
+    switched: bool,
+    map_params: MapParams,
+    chain_results: Vec<ChainingResult>,
+    mut timer: Option<crate::profile::PairTimer<'_>>,
+) -> AniEstResult {
     if let Some(timer) = &mut timer {
         timer.dp_finished();
     }
@@ -264,7 +299,7 @@ fn chain_seeds_impl(
         &good_interval_chunks,
         ref_sketch,
         query_sketch,
-        &anchor_chunks,
+        anchor_chunks,
         &map_params,
         switched,
     );
@@ -721,6 +756,8 @@ pub struct FlatSeeds {
     kmers: Vec<SeedBits>,
     #[cfg(feature = "cuda")]
     cuda_id: u64,
+    #[cfg(feature = "cuda")]
+    repeat_square_sum: u64,
     pub offsets: Vec<u32>,
     pub positions: Vec<SeedPosition>,
     /// the same seeds as `positions`, ordered by (contig_index, pos)
@@ -753,10 +790,21 @@ impl FlatSeeds {
         }
         #[cfg(feature = "cuda")]
         static NEXT_CUDA_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        #[cfg(feature = "cuda")]
+        let repeat_square_sum = if tiled_cuda_enabled() {
+            offsets.windows(2).fold(0u64, |sum, bounds| {
+                let count = u64::from(bounds[1] - bounds[0]);
+                sum.saturating_add(count * count)
+            })
+        } else {
+            0
+        };
         FlatSeeds {
             kmers,
             #[cfg(feature = "cuda")]
             cuda_id: NEXT_CUDA_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            #[cfg(feature = "cuda")]
+            repeat_square_sum,
             offsets,
             positions,
             po_positions,
@@ -1019,54 +1067,46 @@ fn chunk_anchors_fast(anchors: &[Anchor], qpa: &[Vec<GnPosition>], fragment_leng
     Some((chunks, lengths, block_seeds))
 }
 
+struct PreparedLookup<'a> {
+    switched: bool,
+    hits: &'a mut dyn Iterator<Item = (usize, usize)>,
+}
+
+fn anchor_orientation(reference: &Sketch, query: &Sketch) -> bool {
+    let mean_q = query.contig_lengths.iter().map(|&len| len as f64).sum::<f64>()
+        / query.contig_lengths.len() as f64;
+    let mean_r = reference.contig_lengths.iter().map(|&len| len as f64).sum::<f64>()
+        / reference.contig_lengths.len() as f64;
+    let (query_len, reference_len) =
+        if query.total_sequence_length > 100_000 && reference.total_sequence_length > 100_000 {
+            (
+                query.marker_seeds.len() as f64 * query.c as f64,
+                reference.marker_seeds.len() as f64 * reference.c as f64,
+            )
+        } else {
+            (query.total_sequence_length as f64, reference.total_sequence_length as f64)
+        };
+    switch_qr(mean_r, mean_q, query_len, reference_len, &query.file_name, &reference.file_name)
+}
+
 fn get_anchors(
     ref_sketch: &Sketch,
     query_sketch: &Sketch,
     flats: Option<(&FlatSeeds, &FlatSeeds)>,
     map_params: &MapParams,
     timer: Option<&mut crate::profile::PairTimer<'_>>,
+    prepared_lookup: Option<PreparedLookup<'_>>,
 ) -> (AnchorChunks, bool) {
     let k = map_params.k;
-    let mut query_positions_all;
-    let switched;
-    if ref_sketch.contig_lengths.is_empty() || query_sketch.contig_lengths.is_empty(){
+    if ref_sketch.contig_lengths.is_empty() || query_sketch.contig_lengths.is_empty() {
         return (AnchorChunks::default(), true);
     }
-//    let score_query = query_sketch.total_sequence_length as f64
-//    let score_ref = ref_sketch.total_sequence_length as f64
-//        * (ref_sketch.total_sequence_length as f64 / ref_sketch.contigs.len() as f64).ln();
-//
-    let mut ctgs_q = query_sketch.contig_lengths.iter().collect::<Vec<&GnPosition>>();
-    let mean_ctg_len_q = query_sketch.contig_lengths.iter().map(|x| *x as f64).sum::<f64>()
-        /(query_sketch.contig_lengths.len() as f64);
-    ctgs_q.sort_unstable();
-//    let med_ctg_len_q = *ctgs_q[query_sketch.contig_lengths.len()/2] as f64;
-    let mean_ctg_len_r = ref_sketch.contig_lengths.iter().map(|x| *x as f64).sum::<f64>()
-        /(ref_sketch.contig_lengths.len() as f64);
-
-//    let score_query = (query_sketch.total_sequence_length as f64)
-//        * f64::min(med_ctg_len_q, 40000.);
-//    let score_ref = (ref_sketch.total_sequence_length as f64)
-//        * f64::min(med_ctg_len_r, 40000.);
-
-    let query_length_markers_proxy;
-    let ref_length_markers_proxy;
-
-    if query_sketch.total_sequence_length > 100_000 && ref_sketch.total_sequence_length > 100_000{
-        query_length_markers_proxy = query_sketch.marker_seeds.len() as f64 * query_sketch.c as f64;
-        ref_length_markers_proxy = ref_sketch.marker_seeds.len() as f64 * ref_sketch.c as f64;
-    }
-    else{
-        query_length_markers_proxy = query_sketch.total_sequence_length as f64;
-        ref_length_markers_proxy = ref_sketch.total_sequence_length as f64;
-    }
-    if switch_qr(mean_ctg_len_r,mean_ctg_len_q, query_length_markers_proxy, ref_length_markers_proxy, &query_sketch.file_name, &ref_sketch.file_name){
-        switched = true;
-        query_positions_all = vec![vec![]; ref_sketch.contigs.len()];
-    } else {
-        switched = false;
-        query_positions_all = vec![vec![]; query_sketch.contigs.len()];
-    }
+    let switched = prepared_lookup.as_ref().map_or_else(
+        || anchor_orientation(ref_sketch, query_sketch),
+        |lookup| lookup.switched,
+    );
+    let query_contigs = if switched { ref_sketch.contigs.len() } else { query_sketch.contigs.len() };
+    let mut query_positions_all = vec![vec![]; query_contigs];
     let mut anchors = vec![];
     let mut query_kmers_with_hits = 0;
     let mut presorted = false;
@@ -1121,7 +1161,17 @@ fn get_anchors(
         );
         #[cfg(not(feature = "cuda"))]
         let use_cuda = false;
-        if use_cuda {
+        if let Some(lookup) = prepared_lookup {
+            let mut hits = lookup.hits.peekable();
+            for query_index in 0..fq.kmers.len() {
+                let reference_index = match hits.peek() {
+                    Some(&(index, _)) if index == query_index => hits.next().map(|(_, index)| index),
+                    _ => None,
+                };
+                record_match(query_index, reference_index);
+            }
+            debug_assert!(hits.next().is_none());
+        } else if use_cuda {
             #[cfg(feature = "cuda")]
             {
                 let indices = crate::cuda::match_keys(fr.cuda_id, fr.kmers(), fq.cuda_id, fq.kmers())
@@ -1769,61 +1819,85 @@ fn chain_dp_int(
     true
 }
 
+fn past_chain_length(map_params: &MapParams) -> u32 {
+    usize::min(map_params.fragment_length / 2, map_params.bp_chain_band) as u32
+}
+
 #[cfg(feature = "cuda")]
-fn cuda_chain_chunks(
-    anchor_chunks: &AnchorChunks,
+fn cuda_chain_config(
     map_params: &MapParams,
     past_chain_length: u32,
-) -> Vec<(usize, ChainingResult)> {
-    use crate::cuda::{ChainAnchor, ChainConfig, MAX_CHAIN_BAND};
-
-    let Some((anchor_score, max_gap, max_linear_distance)) =
-        integer_chain_params(map_params, past_chain_length)
-    else {
-        return Vec::new();
-    };
-    if map_params.index_chain_band > MAX_CHAIN_BAND {
-        return Vec::new();
+) -> Option<crate::cuda::ChainConfig> {
+    let (anchor_score, max_gap, max_linear_distance) =
+        integer_chain_params(map_params, past_chain_length)?;
+    if map_params.index_chain_band > crate::cuda::MAX_CHAIN_BAND {
+        return None;
     }
-    let config = ChainConfig {
+    Some(crate::cuda::ChainConfig {
         past_chain_length: past_chain_length as i32,
         band: map_params.index_chain_band as u32,
         anchor_score,
         max_gap,
         max_linear_distance,
-    };
-    let mut eligible = Vec::new();
-    let mut offsets = vec![0_u32];
-    let mut anchors = Vec::new();
-    for (index, chunk) in anchor_chunks.chunks.iter().enumerate() {
-        if chunk.is_empty() || !integer_chain_chunk_supported(chunk, anchor_score) {
-            continue;
-        }
-        let Some(end) = anchors.len().checked_add(chunk.len()).and_then(|n| u32::try_from(n).ok())
-        else {
-            continue;
-        };
-        eligible.push(index);
-        offsets.push(end);
-        anchors.extend(chunk.iter().map(|anchor| ChainAnchor {
-            query_pos: anchor.query_pos as i32,
-            ref_pos: anchor.ref_pos as i32,
-            ref_contig: anchor.ref_contig,
-            tag: chain_tag(anchor),
-        }));
-    }
-    if eligible.is_empty() {
-        return Vec::new();
-    }
-    let steps = crate::cuda::chain_chunks(config, &anchors, &offsets)
-        .unwrap_or_else(|err| panic!("CUDA chaining failed: {}", err));
-    CUDA_CHAINS.fetch_add(eligible.len(), std::sync::atomic::Ordering::Relaxed);
+    })
+}
 
-    let num_chunks = anchor_chunks.chunks.len();
-    eligible
-        .into_iter()
-        .zip(offsets.windows(2))
-        .map(|(chunk_index, bounds)| {
+#[cfg(feature = "cuda")]
+struct CudaChunkOrigin {
+    pair: usize,
+    chunk: usize,
+    num_chunks: usize,
+}
+
+#[cfg(feature = "cuda")]
+struct CudaChainBatch {
+    config: crate::cuda::ChainConfig,
+    anchors: Vec<crate::cuda::ChainAnchor>,
+    offsets: Vec<u32>,
+    origins: Vec<CudaChunkOrigin>,
+}
+
+#[cfg(feature = "cuda")]
+impl CudaChainBatch {
+    fn new(config: crate::cuda::ChainConfig) -> Self {
+        Self {
+            config,
+            anchors: Vec::new(),
+            offsets: vec![0],
+            origins: Vec::new(),
+        }
+    }
+
+    fn push_pair(&mut self, pair: usize, anchor_chunks: &AnchorChunks) {
+        let num_chunks = anchor_chunks.chunks.len();
+        for (index, chunk) in anchor_chunks.chunks.iter().enumerate() {
+            if chunk.is_empty() || !integer_chain_chunk_supported(chunk, self.config.anchor_score) {
+                continue;
+            }
+            let Some(end) = self.anchors.len().checked_add(chunk.len()).and_then(|n| u32::try_from(n).ok())
+            else {
+                continue;
+            };
+            self.origins.push(CudaChunkOrigin { pair, chunk: index, num_chunks });
+            self.offsets.push(end);
+            self.anchors.extend(chunk.iter().map(|anchor| crate::cuda::ChainAnchor {
+                query_pos: anchor.query_pos as i32,
+                ref_pos: anchor.ref_pos as i32,
+                ref_contig: anchor.ref_contig,
+                tag: chain_tag(anchor),
+            }));
+        }
+    }
+
+    fn solve(self) -> Vec<(usize, usize, ChainingResult)> {
+        if self.origins.is_empty() {
+            return Vec::new();
+        }
+        let steps = crate::cuda::chain_chunks(self.config, &self.anchors, &self.offsets)
+            .unwrap_or_else(|err| panic!("CUDA chaining failed: {}", err));
+        CUDA_CHAINS.fetch_add(self.origins.len(), std::sync::atomic::Ordering::Relaxed);
+
+        self.origins.into_iter().zip(self.offsets.windows(2)).map(|(origin, bounds)| {
             let chunk_steps = &steps[bounds[0] as usize..bounds[1] as usize];
             let mut pointer_vec = Vec::with_capacity(chunk_steps.len());
             let mut score_vec = Vec::with_capacity(chunk_steps.len());
@@ -1838,9 +1912,15 @@ fn cuda_chain_chunks(
                 pointer_vec.push(previous);
                 score_vec.push(step.score as f64);
             }
-            (chunk_index, ChainingResult { pointer_vec, chain_part, score_vec, num_chunks })
-        })
-        .collect()
+            let result = ChainingResult {
+                pointer_vec,
+                chain_part,
+                score_vec,
+                num_chunks: origin.num_chunks,
+            };
+            (origin.pair, origin.chunk, result)
+        }).collect()
+    }
 }
 
 fn chain_anchors_ani(
@@ -1848,28 +1928,36 @@ fn chain_anchors_ani(
     map_params: &MapParams,
     _allow_cuda: bool,
 ) -> Vec<ChainingResult> {
-    let mut chaining_results = vec![];
-
-    let num_chunks = anchor_chunks.chunks.len();
-    let past_chain_length = usize::min(map_params.fragment_length / 2, map_params.bp_chain_band) as u32;
-    let mut dp_scratch = DpScratch::default();
     #[cfg(feature = "cuda")]
-    let mut gpu_results = if _allow_cuda
+    if _allow_cuda
         && matches!(
             cuda_stage().unwrap_or_else(|err| panic!("{}", err)),
             Some(CudaStage::Chain | CudaStage::Both)
         )
     {
-        cuda_chain_chunks(anchor_chunks, map_params, past_chain_length)
-    } else {
-        Vec::new()
+        if let Some(config) = cuda_chain_config(map_params, past_chain_length(map_params)) {
+            let mut batch = CudaChainBatch::new(config);
+            batch.push_pair(0, anchor_chunks);
+            let gpu_results = batch.solve().into_iter().map(|(_, chunk, result)| (chunk, result)).collect();
+            return chain_anchors_with_results(anchor_chunks, map_params, gpu_results);
+        }
     }
-    .into_iter()
-    .peekable();
+    chain_anchors_with_results(anchor_chunks, map_params, Vec::new())
+}
 
-    for anchor_chunk in anchor_chunks.chunks.iter() {
-        #[cfg(feature = "cuda")]
-        if let Some((_, result)) = gpu_results.next_if(|(index, _)| *index == chaining_results.len()) {
+fn chain_anchors_with_results(
+    anchor_chunks: &AnchorChunks,
+    map_params: &MapParams,
+    gpu_results: Vec<(usize, ChainingResult)>,
+) -> Vec<ChainingResult> {
+    let num_chunks = anchor_chunks.chunks.len();
+    let past_chain_length = past_chain_length(map_params);
+    let mut dp_scratch = DpScratch::default();
+    let mut chaining_results = Vec::with_capacity(num_chunks);
+    let mut gpu_results = gpu_results.into_iter().peekable();
+
+    for (index, anchor_chunk) in anchor_chunks.chunks.iter().enumerate() {
+        if let Some((_, result)) = gpu_results.next_if(|(chunk, _)| *chunk == index) {
             chaining_results.push(result);
             continue;
         }

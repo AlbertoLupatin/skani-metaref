@@ -4,6 +4,12 @@ use std::ptr;
 
 pub(crate) const NO_MATCH: u32 = u32::MAX;
 pub(crate) const MAX_CHAIN_BAND: usize = 32;
+pub(crate) const MAX_TILE_PAIRS: usize = 256;
+pub(crate) const MAX_TILE_INPUT_KEYS: usize = 2_000_000;
+pub(crate) const MAX_TILE_QUERY_KEYS: usize = 2_000_000;
+
+// The CUDA lookup kernel processes one such work item per block.
+const TILE_THREADS: usize = 256;
 
 #[derive(Default)]
 #[repr(C)]
@@ -40,6 +46,20 @@ extern "C" {
         chunk_count: usize,
         steps: *mut ChainStep,
     ) -> c_int;
+    fn skani_cuda_lookup_tile(
+        buffers: *mut DeviceBuffer,
+        keys: *const u32,
+        key_count: usize,
+        work: *const TileLookupWork,
+        work_count: usize,
+        query_count: usize,
+        prefix: *mut u32,
+    ) -> c_int;
+    fn skani_cuda_lookup_tile_copy(
+        buffers: *mut DeviceBuffer,
+        hits: *mut SeedMatch,
+        hit_count: usize,
+    ) -> c_int;
 }
 
 #[derive(Default)]
@@ -52,6 +72,7 @@ struct Workspace {
 thread_local! {
     static WORKSPACE: RefCell<Workspace> = RefCell::new(Workspace::default());
     static CHAIN_BUFFERS: RefCell<[DeviceBuffer; 3]> = RefCell::new(Default::default());
+    static LOOKUP_TILE_BUFFERS: RefCell<[DeviceBuffer; 6]> = RefCell::new(Default::default());
 }
 
 fn check(status: c_int, operation: &str) -> Result<(), String> {
@@ -118,6 +139,137 @@ pub(crate) fn match_keys(
         Ok::<(), String>(())
     })?;
     Ok(matches)
+}
+
+#[repr(C)]
+struct TileLookupWork {
+    reference_start: u32,
+    reference_count: u32,
+    query_start: u32,
+    query_count: u32,
+    query_index: u32,
+    staging_start: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LookupPair {
+    pub(crate) reference: usize,
+    pub(crate) query: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub(crate) struct SeedMatch {
+    pub(crate) query_index: u32,
+    pub(crate) reference_index: u32,
+}
+
+pub(crate) struct LookupTile {
+    /// One start per pair, plus the end of the last pair.
+    pub(crate) offsets: Vec<usize>,
+    /// Only hits, in pair order, then ascending query-key index.
+    pub(crate) matches: Vec<SeedMatch>,
+}
+
+/// Uploads each sorted unique key list once, even when several pairs use it.
+pub(crate) fn lookup_pairs(
+    sketches: &[&[u32]],
+    pairs: &[LookupPair],
+) -> Result<LookupTile, String> {
+    if pairs.len() > MAX_TILE_PAIRS {
+        return Err(format!("CUDA lookup tile supports at most {MAX_TILE_PAIRS} pairs"));
+    }
+
+    let mut key_count = 0usize;
+    let mut ranges = Vec::with_capacity(sketches.len());
+    for sketch in sketches {
+        ranges.push((key_count, sketch.len()));
+        key_count = key_count
+            .checked_add(sketch.len())
+            .filter(|&count| count <= MAX_TILE_INPUT_KEYS)
+            .ok_or_else(|| {
+                format!("CUDA lookup tile supports at most {MAX_TILE_INPUT_KEYS} input keys")
+            })?;
+    }
+
+    let mut work = Vec::new();
+    let mut pair_blocks = Vec::with_capacity(pairs.len() + 1);
+    let mut query_total = 0usize;
+    for pair in pairs {
+        pair_blocks.push(work.len());
+        let &(reference_start, reference_count) = ranges
+            .get(pair.reference)
+            .ok_or_else(|| format!("CUDA lookup tile has invalid reference index {}", pair.reference))?;
+        let &(query_start, query_count) = ranges
+            .get(pair.query)
+            .ok_or_else(|| format!("CUDA lookup tile has invalid query index {}", pair.query))?;
+        if reference_count == 0 || query_count == 0 {
+            continue;
+        }
+        let staging_start = query_total;
+        query_total = query_total
+            .checked_add(query_count)
+            .filter(|&count| count <= MAX_TILE_QUERY_KEYS)
+            .ok_or_else(|| {
+                format!("CUDA lookup tile supports at most {MAX_TILE_QUERY_KEYS} query keys")
+            })?;
+        for query_index in (0..query_count).step_by(TILE_THREADS) {
+            work.push(TileLookupWork {
+                reference_start: reference_start as u32,
+                reference_count: reference_count as u32,
+                query_start: (query_start + query_index) as u32,
+                query_count: TILE_THREADS.min(query_count - query_index) as u32,
+                query_index: query_index as u32,
+                staging_start: (staging_start + query_index) as u32,
+            });
+        }
+    }
+    pair_blocks.push(work.len());
+    if work.is_empty() {
+        return Ok(LookupTile {
+            offsets: vec![0; pairs.len() + 1],
+            matches: Vec::new(),
+        });
+    }
+
+    let mut keys = Vec::with_capacity(key_count);
+    for sketch in sketches {
+        keys.extend_from_slice(sketch);
+    }
+    let mut prefix = vec![0; work.len() + 1];
+    LOOKUP_TILE_BUFFERS.with(|buffers| {
+        let mut buffers = buffers.borrow_mut();
+        // The packed ranges and work groups are bounded by the checked host
+        // lengths. The native call completes the tile before copying counts.
+        let status = unsafe {
+            skani_cuda_lookup_tile(
+                buffers.as_mut_ptr(),
+                keys.as_ptr(),
+                keys.len(),
+                work.as_ptr(),
+                work.len(),
+                query_total,
+                prefix.as_mut_ptr(),
+            )
+        };
+        check(status, "looking up seed keys in a CUDA tile")?;
+
+        let hit_count = prefix[work.len()] as usize;
+        if hit_count > query_total || prefix[0] != 0 || prefix.windows(2).any(|p| p[0] > p[1]) {
+            return Err("CUDA lookup tile returned invalid match offsets".to_owned());
+        }
+        let mut matches = vec![SeedMatch::default(); hit_count];
+        if hit_count != 0 {
+            let status = unsafe {
+                skani_cuda_lookup_tile_copy(buffers.as_mut_ptr(), matches.as_mut_ptr(), hit_count)
+            };
+            check(status, "copying CUDA tile seed matches")?;
+        }
+        Ok(LookupTile {
+            offsets: pair_blocks.iter().map(|&block| prefix[block] as usize).collect(),
+            matches,
+        })
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -190,7 +342,10 @@ pub(crate) fn chain_chunks(
 
 #[cfg(test)]
 mod tests {
-    use super::{chain_chunks, match_keys, probe, ChainAnchor, ChainConfig, ChainStep, NO_MATCH};
+    use super::{
+        chain_chunks, lookup_pairs, match_keys, probe, ChainAnchor, ChainConfig, ChainStep,
+        LookupPair, SeedMatch, NO_MATCH,
+    };
 
     fn assert_matches(reference_id: u64, reference: &[u32], query_id: u64, query: &[u32]) {
         let expected: Vec<u32> = query
@@ -222,6 +377,53 @@ mod tests {
         assert_matches(1, &reference, 2, &query);
         assert_matches(5, &[], 2, &query);
         assert_matches(1, &reference, 6, &[]);
+    }
+
+    #[test]
+    fn empty_cuda_lookup_tiles_keep_pair_offsets() {
+        let sketches = [&[0, 1][..], &[][..]];
+        let pairs = [
+            LookupPair { reference: 0, query: 1 },
+            LookupPair { reference: 1, query: 0 },
+            LookupPair { reference: 1, query: 1 },
+        ];
+        let tile = lookup_pairs(&sketches, &pairs).unwrap();
+        assert_eq!(tile.offsets, [0, 0, 0, 0]);
+        assert!(tile.matches.is_empty());
+        assert!(lookup_pairs(&sketches, &[LookupPair { reference: 0, query: 2 }]).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires an NVIDIA GPU with a CUDA driver"]
+    fn cuda_lookup_tile_matches_cpu() {
+        probe().unwrap();
+        let even: Vec<u32> = (0..70_000).step_by(2).chain([u32::MAX]).collect();
+        let mixed: Vec<u32> = (1..70_000).step_by(3).chain([u32::MAX]).collect();
+        let odd: Vec<u32> = (1..70_000).step_by(2).collect();
+        let sketches = [even.as_slice(), mixed.as_slice(), odd.as_slice(), &[]];
+        let pairs = [(0, 1), (2, 0), (1, 0), (3, 1), (0, 0), (1, 3), (0, 1)]
+            .map(|(reference, query)| LookupPair { reference, query });
+
+        for batch in [&pairs[..], &pairs[2..5], &pairs[..]] {
+            let mut offsets = vec![0];
+            let mut expected = Vec::new();
+            for pair in batch {
+                expected.extend(sketches[pair.query].iter().enumerate().filter_map(
+                    |(query_index, key)| {
+                        let reference_index = sketches[pair.reference].binary_search(key).ok()?;
+                        Some(SeedMatch {
+                            query_index: query_index as u32,
+                            reference_index: reference_index as u32,
+                        })
+                    },
+                ));
+                offsets.push(expected.len());
+            }
+
+            let actual = lookup_pairs(&sketches, batch).unwrap();
+            assert_eq!(actual.offsets, offsets);
+            assert_eq!(actual.matches, expected);
+        }
     }
 
     fn chain_cpu(config: ChainConfig, anchors: &[ChainAnchor]) -> Vec<ChainStep> {

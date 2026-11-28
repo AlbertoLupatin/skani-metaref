@@ -69,86 +69,128 @@ pub fn triangle(command_params: CommandParams, mut sketch_params: SketchParams) 
         }
     }
 
+    #[cfg(feature = "cuda")]
+    let tiled = chain::tiled_cuda_enabled();
+    #[cfg(not(feature = "cuda"))]
+    let tiled = false;
     let profile = Profile::new(true);
-    (0..ref_sketches.len() - 1)
-        .collect::<Vec<usize>>()
-        .into_par_iter()
-        .for_each(|i| {
-            let ref_sketch_i = &ref_sketches[i];
-            let screened_refs = Profile::screen(profile.as_ref(), || {
-                screen::screen_refs(
-                    screen_val,
-                    &kmer_to_sketch,
-                    ref_sketch_i,
-                    &sketch_params,
-                    &ref_sketches,
-                    command_params.rescue_small,
-                )
-            });
-            debug!(
-                "{} has {} refs passing screening.",
-                ref_sketch_i.file_name,
-                screened_refs.len()
-            );
-            screened_refs.into_par_iter().for_each(|j| {
-                if j > i {
-                    let map_params = chain::map_params_from_sketch(
-                        ref_sketch_i,
-                        sketch_params.use_aa,
-                        &command_params,
-                        &model_opt 
-                    );
-                    let ref_sketch_j = &ref_sketches[j];
-                    let ani_res = chain::chain_seeds_flat_profiled(
-                        ref_sketch_i,
-                        ref_sketch_j,
-                        &flats[i],
-                        &flats[j],
-                        map_params,
-                        profile.as_ref(),
-                    );
-                    if ani_res.ani > 0.1 {
-                        let mut locked = anis.lock().unwrap();
-                        let mapi = locked.entry(i).or_insert(FxHashMap::default());
-                        mapi.insert(j, ani_res);
-                    }
-                }
-            });
-
-            let c;
-            {
-                let mut locked = counter.lock().unwrap();
-                *locked += 1;
-                c = *locked;
-            }
-            if c % 100 == 0 && c != 0 {
-                info!("{} query sequences processed.", c);
-                if c % INTERMEDIATE_WRITE_COUNT == 0 && c != 0 && command_params.sparse{
-                    let moved_anis: FxHashMap<_,_>;
-                    {
-                        let mut locked = anis.lock().unwrap();
-                        moved_anis = std::mem::take(&mut locked);
-                        let mut locked = first.lock().unwrap();
-                        info!("Writing results for {} query sequences.", INTERMEDIATE_WRITE_COUNT);
-                        file_io::write_sparse_matrix(
-                            &moved_anis,
-                            &ref_sketches,
-                            &command_params.out_file_name,
-                            sketch_params.use_aa,
-                            command_params.est_ci,
-                            command_params.detailed_out,
-                            command_params.diagonal,
-                            !*locked,
-                        );
-                        if *locked == true {
-                            *locked = false;
-                        }
-                    }
-                }
-            }
-
-            //
+    let profile = if tiled && profile.is_some() {
+        warn!("SKANI_PROFILE per-pair timings are unavailable in tiled mode");
+        None
+    } else {
+        profile
+    };
+    let record_result = |(i, j), result: AniEstResult| {
+        if result.ani > 0.1 {
+            let mut locked = anis.lock().unwrap();
+            locked.entry(i).or_insert_with(FxHashMap::default).insert(j, result);
+        }
+    };
+    let screening_refs = |i: usize| {
+        let screened = Profile::screen(profile.as_ref(), || {
+            screen::screen_refs(
+                screen_val,
+                &kmer_to_sketch,
+                &ref_sketches[i],
+                &sketch_params,
+                &ref_sketches,
+                command_params.rescue_small,
+            )
         });
+        debug!("{} has {} refs passing screening.", ref_sketches[i].file_name, screened.len());
+        screened
+    };
+    let pair_params = |i: usize| {
+        chain::map_params_from_sketch(
+            &ref_sketches[i],
+            sketch_params.use_aa,
+            &command_params,
+            &model_opt,
+        )
+    };
+    let finish_query = || {
+        let c;
+        {
+            let mut locked = counter.lock().unwrap();
+            *locked += 1;
+            c = *locked;
+        }
+        if c % 100 == 0 && c != 0 {
+            info!("{} query sequences processed.", c);
+            if c % INTERMEDIATE_WRITE_COUNT == 0 && c != 0 && command_params.sparse{
+                let moved_anis: FxHashMap<_,_>;
+                {
+                    let mut locked = anis.lock().unwrap();
+                    moved_anis = std::mem::take(&mut locked);
+                    let mut locked = first.lock().unwrap();
+                    info!("Writing results for {} query sequences.", INTERMEDIATE_WRITE_COUNT);
+                    file_io::write_sparse_matrix(
+                        &moved_anis,
+                        &ref_sketches,
+                        &command_params.out_file_name,
+                        sketch_params.use_aa,
+                        command_params.est_ci,
+                        command_params.detailed_out,
+                        command_params.diagonal,
+                        !*locked,
+                    );
+                    if *locked == true {
+                        *locked = false;
+                    }
+                }
+            }
+        }
+
+    };
+    let compare_untiled = || {
+        (0..ref_sketches.len() - 1).into_par_iter().for_each(|i| {
+            screening_refs(i).into_par_iter().filter(|&j| j > i).for_each(|j| {
+                let result = chain::chain_seeds_flat_profiled(
+                    &ref_sketches[i],
+                    &ref_sketches[j],
+                    &flats[i],
+                    &flats[j],
+                    pair_params(i),
+                    profile.as_ref(),
+                );
+                record_result((i, j), result);
+            });
+            finish_query();
+        });
+    };
+
+    if tiled {
+        #[cfg(feature = "cuda")]
+        {
+            let mut batch = chain::TiledPairs::new();
+            let mut emit = record_result;
+            let indices: Vec<_> = (0..ref_sketches.len() - 1).collect();
+            for queries in indices.chunks(chain::QUERY_WINDOW_SIZE) {
+                let candidates = queries.par_iter().map(|&i| {
+                    let refs = screening_refs(i).into_iter().filter(|&j| j > i).collect();
+                    (i, refs)
+                }).collect();
+                chain::for_each_candidate_window(candidates, |i, j| {
+                    batch.push((i, j), chain::TiledPair {
+                        reference: &ref_sketches[i],
+                        query: &ref_sketches[j],
+                        reference_flat: &flats[i],
+                        query_flat: &flats[j],
+                        map_params: pair_params(i),
+                    }, &mut emit);
+                });
+                for &i in queries {
+                    if (i + 1) % 100 == 0 {
+                        batch.flush(&mut emit);
+                    }
+                    finish_query();
+                }
+            }
+            batch.flush(&mut emit);
+        }
+    } else {
+        compare_untiled();
+    }
     if let Some(profile) = profile {
         let n = ref_sketches.len() as u128;
         profile.report("triangle", n * (n - 1) / 2);

@@ -107,75 +107,53 @@ pub fn dist(command_params: CommandParams, mut sketch_params: SketchParams) {
     let anis: Mutex<Vec<AniEstResult>> = Mutex::new(vec![]);
     let counter: Mutex<usize> = Mutex::new(0);
     let first_write: Mutex<bool> = Mutex::new(true);
+    #[cfg(feature = "cuda")]
+    let tiled = chain::tiled_cuda_enabled();
+    #[cfg(not(feature = "cuda"))]
+    let tiled = false;
     let profile = Profile::new(command_params.screen);
-    js.into_par_iter().for_each(|j| {
-        let query_sketch = &query_sketches[j];
-        if !command_params.screen {
-            let is = (0..ref_sketches.len()).into_iter().collect::<Vec<usize>>();
-            is.into_par_iter().for_each(|i| {
-                let ref_sketch = &ref_sketches[i];
-                let passed_screen = Profile::screen(profile.as_ref(), || {
-                    screen::check_markers_quickly(
-                        query_sketch,
-                        ref_sketch,
-                        screen_val,
-                        command_params.rescue_small,
-                    )
-                });
-                if passed_screen {
-                    let map_params = chain::map_params_from_sketch(
-                        ref_sketch,
-                        sketch_params.use_aa,
-                        &command_params,
-                        &model_opt,
-                    );
-                    let ani_res = chain::chain_seeds_flat_profiled(
-                        ref_sketch,
-                        query_sketch,
-                        &ref_flats[i],
-                        &query_flats[j],
-                        map_params,
-                        profile.as_ref(),
-                    );
-                    if ani_res.ani > 0.1 {
-                        let mut locked = anis.lock().unwrap();
-                        locked.push(ani_res);
-                    }
-                }
-            });
-        } else {
-            let refs_passing_screen_table = Profile::screen(profile.as_ref(), || {
-                screen::screen_refs(
-                    screen_val,
-                    &kmer_to_sketch,
-                    query_sketch,
-                    &sketch_params,
-                    &ref_sketches,
-                    command_params.rescue_small,
-                )
-            });
-            refs_passing_screen_table.into_par_iter().for_each(|i| {
-                let ref_sketch = &ref_sketches[i];
-                let map_params = chain::map_params_from_sketch(
-                    ref_sketch,
-                    sketch_params.use_aa,
-                    &command_params,
-                    &model_opt
-                );
-                let ani_res = chain::chain_seeds_flat_profiled(
-                    ref_sketch,
-                    query_sketch,
-                    &ref_flats[i],
-                    &query_flats[j],
-                    map_params,
-                    profile.as_ref(),
-                );
-                if ani_res.ani > 0.1{
-                    let mut locked = anis.lock().unwrap();
-                    locked.push(ani_res);
-                }
-            });
+    let profile = if tiled && profile.is_some() {
+        warn!("SKANI_PROFILE per-pair timings are unavailable in tiled mode");
+        None
+    } else {
+        profile
+    };
+    let record_result = |(): (), result: AniEstResult| {
+        if result.ani > 0.1 {
+            anis.lock().unwrap().push(result);
         }
+    };
+    let screening_pair = |i: usize, j: usize| {
+        Profile::screen(profile.as_ref(), || {
+            screen::check_markers_quickly(
+                &query_sketches[j],
+                &ref_sketches[i],
+                screen_val,
+                command_params.rescue_small,
+            )
+        })
+    };
+    let screening_refs = |j: usize| {
+        Profile::screen(profile.as_ref(), || {
+            screen::screen_refs(
+                screen_val,
+                &kmer_to_sketch,
+                &query_sketches[j],
+                &sketch_params,
+                &ref_sketches,
+                command_params.rescue_small,
+            )
+        })
+    };
+    let pair_params = |i: usize| {
+        chain::map_params_from_sketch(
+            &ref_sketches[i],
+            sketch_params.use_aa,
+            &command_params,
+            &model_opt,
+        )
+    };
+    let finish_query = || {
         let c;
         {
             let mut locked = counter.lock().unwrap();
@@ -206,7 +184,71 @@ pub fn dist(command_params: CommandParams, mut sketch_params: SketchParams) {
                 }
             }
         }
-    });
+    };
+    let compare_untiled = || {
+        js.par_iter().copied().for_each(|j| {
+            let compare = |i| {
+                let result = chain::chain_seeds_flat_profiled(
+                    &ref_sketches[i],
+                    &query_sketches[j],
+                    &ref_flats[i],
+                    &query_flats[j],
+                    pair_params(i),
+                    profile.as_ref(),
+                );
+                record_result((), result);
+            };
+            if command_params.screen {
+                screening_refs(j).into_par_iter().for_each(compare);
+            } else {
+                (0..ref_sketches.len()).into_par_iter().for_each(|i| {
+                    if screening_pair(i, j) {
+                        compare(i);
+                    }
+                });
+            }
+            finish_query();
+        });
+    };
+
+    if tiled {
+        #[cfg(feature = "cuda")]
+        {
+            let mut batch = chain::TiledPairs::new();
+            let mut emit = record_result;
+            for queries in js.chunks(chain::QUERY_WINDOW_SIZE) {
+                let candidates = queries.par_iter().map(|&j| {
+                    let references = if command_params.screen {
+                        screening_refs(j).into_iter().collect()
+                    } else {
+                        (0..ref_sketches.len()).into_par_iter()
+                            .filter(|&i| screening_pair(i, j))
+                            .collect()
+                    };
+                    (j, references)
+                }).collect();
+                chain::for_each_candidate_window(candidates, |j, i| {
+                    batch.push((), chain::TiledPair {
+                        reference: &ref_sketches[i],
+                        query: &query_sketches[j],
+                        reference_flat: &ref_flats[i],
+                        query_flat: &query_flats[j],
+                        map_params: pair_params(i),
+                    }, &mut emit);
+                });
+                for &j in queries {
+                    // Commit this block before progress reporting can write it.
+                    if (j + 1) % 100 == 0 {
+                        batch.flush(&mut emit);
+                    }
+                    finish_query();
+                }
+            }
+            batch.flush(&mut emit);
+        }
+    } else {
+        compare_untiled();
+    }
     if let Some(profile) = profile {
         profile.report("dist", ref_sketches.len() as u128 * query_sketches.len() as u128);
     }
