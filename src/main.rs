@@ -585,6 +585,21 @@ fn main() {
         )
         .get_matches();
 
+    let use_cuda = skani::chain::cuda_requested();
+    if use_cuda {
+        if !matches!(
+            matches.subcommand_name(),
+            Some(params::DIST_STRING | params::TRIANGLE_STRING)
+        ) {
+            eprintln!("skani: SKANI_GPU=1 is supported for dist and triangle");
+            std::process::exit(2);
+        }
+        if let Err(err) = skani::chain::check_cuda() {
+            eprintln!("skani: {}", err);
+            std::process::exit(2);
+        }
+    }
+
     let (sketch_params, command_params) = parse::parse_params(&matches);
 
     let cmd_txt = env::args().into_iter().collect::<Vec<String>>().join(" ");
@@ -604,5 +619,11 @@ fn main() {
         dist::dist(command_params, sketch_params);
     } else if command_params.mode == params::Mode::Triangle {
         triangle::triangle(command_params, sketch_params);
+    }
+    #[cfg(feature = "cuda")]
+    if use_cuda {
+        let (lookups, chained_chunks) = skani::chain::cuda_counts();
+        eprintln!("skani: CUDA k-mer lookups completed: {}", lookups);
+        eprintln!("skani: CUDA chaining chunks completed: {}", chained_chunks);
     }
 }

@@ -1,6 +1,7 @@
 use crate::chain;
 use crate::file_io;
 use crate::params::*;
+use crate::profile::Profile;
 use crate::regression;
 use crate::screen;
 use crate::types::*;
@@ -68,19 +69,22 @@ pub fn triangle(command_params: CommandParams, mut sketch_params: SketchParams) 
         }
     }
 
+    let profile = Profile::new(true);
     (0..ref_sketches.len() - 1)
         .collect::<Vec<usize>>()
         .into_par_iter()
         .for_each(|i| {
             let ref_sketch_i = &ref_sketches[i];
-            let screened_refs = screen::screen_refs(
-                screen_val,
-                &kmer_to_sketch,
-                ref_sketch_i,
-                &sketch_params,
-                &ref_sketches,
-                command_params.rescue_small
-            );
+            let screened_refs = Profile::screen(profile.as_ref(), || {
+                screen::screen_refs(
+                    screen_val,
+                    &kmer_to_sketch,
+                    ref_sketch_i,
+                    &sketch_params,
+                    &ref_sketches,
+                    command_params.rescue_small,
+                )
+            });
             debug!(
                 "{} has {} refs passing screening.",
                 ref_sketch_i.file_name,
@@ -95,7 +99,14 @@ pub fn triangle(command_params: CommandParams, mut sketch_params: SketchParams) 
                         &model_opt 
                     );
                     let ref_sketch_j = &ref_sketches[j];
-                    let ani_res = chain::chain_seeds_flat(ref_sketch_i, ref_sketch_j, &flats[i], &flats[j], map_params);
+                    let ani_res = chain::chain_seeds_flat_profiled(
+                        ref_sketch_i,
+                        ref_sketch_j,
+                        &flats[i],
+                        &flats[j],
+                        map_params,
+                        profile.as_ref(),
+                    );
                     if ani_res.ani > 0.1 {
                         let mut locked = anis.lock().unwrap();
                         let mapi = locked.entry(i).or_insert(FxHashMap::default());
@@ -138,6 +149,10 @@ pub fn triangle(command_params: CommandParams, mut sketch_params: SketchParams) 
 
             //
         });
+    if let Some(profile) = profile {
+        let n = ref_sketches.len() as u128;
+        profile.report("triangle", n * (n - 1) / 2);
+    }
     let anis = anis.into_inner().unwrap();
 
     if command_params.sparse {

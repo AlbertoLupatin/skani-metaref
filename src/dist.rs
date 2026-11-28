@@ -2,6 +2,7 @@ use crate::chain;
 use crate::regression;
 use crate::file_io;
 use crate::params::*;
+use crate::profile::Profile;
 use crate::screen;
 use crate::types::*;
 use log::*;
@@ -106,14 +107,21 @@ pub fn dist(command_params: CommandParams, mut sketch_params: SketchParams) {
     let anis: Mutex<Vec<AniEstResult>> = Mutex::new(vec![]);
     let counter: Mutex<usize> = Mutex::new(0);
     let first_write: Mutex<bool> = Mutex::new(true);
+    let profile = Profile::new(command_params.screen);
     js.into_par_iter().for_each(|j| {
         let query_sketch = &query_sketches[j];
         if !command_params.screen {
             let is = (0..ref_sketches.len()).into_iter().collect::<Vec<usize>>();
             is.into_par_iter().for_each(|i| {
                 let ref_sketch = &ref_sketches[i];
-                let passed_screen =
-                    screen::check_markers_quickly(query_sketch, ref_sketch, screen_val, command_params.rescue_small);
+                let passed_screen = Profile::screen(profile.as_ref(), || {
+                    screen::check_markers_quickly(
+                        query_sketch,
+                        ref_sketch,
+                        screen_val,
+                        command_params.rescue_small,
+                    )
+                });
                 if passed_screen {
                     let map_params = chain::map_params_from_sketch(
                         ref_sketch,
@@ -121,8 +129,14 @@ pub fn dist(command_params: CommandParams, mut sketch_params: SketchParams) {
                         &command_params,
                         &model_opt,
                     );
-                    let ani_res;
-                    ani_res = chain::chain_seeds_flat(ref_sketch, query_sketch, &ref_flats[i], &query_flats[j], map_params);
+                    let ani_res = chain::chain_seeds_flat_profiled(
+                        ref_sketch,
+                        query_sketch,
+                        &ref_flats[i],
+                        &query_flats[j],
+                        map_params,
+                        profile.as_ref(),
+                    );
                     if ani_res.ani > 0.1 {
                         let mut locked = anis.lock().unwrap();
                         locked.push(ani_res);
@@ -130,14 +144,16 @@ pub fn dist(command_params: CommandParams, mut sketch_params: SketchParams) {
                 }
             });
         } else {
-            let refs_passing_screen_table = screen::screen_refs(
-                screen_val,
-                &kmer_to_sketch,
-                query_sketch,
-                &sketch_params,
-                &ref_sketches,
-                command_params.rescue_small
-            );
+            let refs_passing_screen_table = Profile::screen(profile.as_ref(), || {
+                screen::screen_refs(
+                    screen_val,
+                    &kmer_to_sketch,
+                    query_sketch,
+                    &sketch_params,
+                    &ref_sketches,
+                    command_params.rescue_small,
+                )
+            });
             refs_passing_screen_table.into_par_iter().for_each(|i| {
                 let ref_sketch = &ref_sketches[i];
                 let map_params = chain::map_params_from_sketch(
@@ -146,7 +162,14 @@ pub fn dist(command_params: CommandParams, mut sketch_params: SketchParams) {
                     &command_params,
                     &model_opt
                 );
-                let ani_res = chain::chain_seeds_flat(ref_sketch, query_sketch, &ref_flats[i], &query_flats[j], map_params);
+                let ani_res = chain::chain_seeds_flat_profiled(
+                    ref_sketch,
+                    query_sketch,
+                    &ref_flats[i],
+                    &query_flats[j],
+                    map_params,
+                    profile.as_ref(),
+                );
                 if ani_res.ani > 0.1{
                     let mut locked = anis.lock().unwrap();
                     locked.push(ani_res);
@@ -184,6 +207,9 @@ pub fn dist(command_params: CommandParams, mut sketch_params: SketchParams) {
             }
         }
     });
+    if let Some(profile) = profile {
+        profile.report("dist", ref_sketches.len() as u128 * query_sketches.len() as u128);
+    }
     let anis = anis.into_inner().unwrap();
     
     file_io::write_query_ref_list(

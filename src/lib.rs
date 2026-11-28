@@ -11,8 +11,12 @@ pub mod triangle;
 pub mod cmd_line;
 pub mod model;
 pub mod regression;
+mod profile;
 
 #[cfg(target_arch = "x86_64")]
 pub mod avx2_seeding;
 #[cfg(feature = "cli")]
 pub mod parse;
+
+#[cfg(feature = "cuda")]
+mod cuda;
