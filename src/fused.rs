@@ -1,5 +1,7 @@
 use super::*;
 use crate::cuda::{ChainConfig, FusedPairResult};
+use std::sync::atomic::AtomicU64;
+use std::time::Instant;
 
 static LAUNCHES: AtomicUsize = AtomicUsize::new(0);
 static MULTIPAIR_LAUNCHES: AtomicUsize = AtomicUsize::new(0);
@@ -7,6 +9,9 @@ static COMPLETED_PAIRS: AtomicUsize = AtomicUsize::new(0);
 static FALLBACK_PAIRS: AtomicUsize = AtomicUsize::new(0);
 static UPLOAD_BYTES: AtomicUsize = AtomicUsize::new(0);
 static DOWNLOAD_BYTES: AtomicUsize = AtomicUsize::new(0);
+static HOST_REBUILD_NS: AtomicU64 = AtomicU64::new(0);
+static HOST_ANI_NS: AtomicU64 = AtomicU64::new(0);
+static HOST_TAIL_NS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn print_fused_counts() {
     for (label, counter) in [
@@ -18,6 +23,16 @@ pub(crate) fn print_fused_counts() {
         ("bytes downloaded", &DOWNLOAD_BYTES),
     ] {
         eprintln!("skani: CUDA fused {}: {}", label, counter.load(Relaxed));
+    }
+    if cuda::fused_timing_enabled() {
+        cuda::print_fused_api_timings();
+        for (label, ns) in [
+            ("host anchor rebuild worker wall", HOST_REBUILD_NS.load(Relaxed)),
+            ("host finish ANI worker wall", HOST_ANI_NS.load(Relaxed)),
+            ("host tile tail wall", HOST_TAIL_NS.load(Relaxed)),
+        ] {
+            cuda::print_fused_timing(label, ns);
+        }
     }
 }
 
@@ -159,16 +174,22 @@ pub(super) fn compare_pairs<'a, Label: Send>(
         process_group(&pending, &indices, config, fragment_length, &mut results);
     }
 
+    let timing = cuda::fused_timing_enabled();
+    let tail_start = timing.then(Instant::now);
     let completed: Vec<_> = pending.into_par_iter().zip(results).map(
         |((label, pair, switched), result)| {
             let Some(result) = result else {
                 count_fallback();
                 return (label, pair.run_cpu());
             };
+            let rebuild_start = timing.then(Instant::now);
             let (reference, query) = pair.effective_flats(switched);
             let query_contigs = if switched { pair.reference.contigs.len() } else { pair.query.contigs.len() };
             let (chunks, chain_results) =
                 decode(reference, query, query_contigs, pair.map_params.fragment_length, result);
+            cuda::record_fused_timing(&HOST_REBUILD_NS, rebuild_start);
+
+            let ani_start = timing.then(Instant::now);
             let switched = switched || chunks.chunks.is_empty();
             let ani = finish_ani(
                 pair.reference,
@@ -179,9 +200,11 @@ pub(super) fn compare_pairs<'a, Label: Send>(
                 chain_results,
                 None,
             );
+            cuda::record_fused_timing(&HOST_ANI_NS, ani_start);
             (label, ani)
         },
     ).collect();
+    cuda::record_fused_timing(&HOST_TAIL_NS, tail_start);
     for (label, ani) in completed {
         emit(label, ani);
     }

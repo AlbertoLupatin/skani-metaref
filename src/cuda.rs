@@ -1,7 +1,10 @@
 mod fused;
 #[cfg(test)]
 pub(crate) use fused::FusedAnchor;
-pub(crate) use fused::{fused_pairs, FusedPairResult, MAX_FUSED_INPUT_POSITIONS};
+pub(crate) use fused::{
+    fused_pairs, fused_timing_enabled, print_fused_api_timings, print_fused_timing,
+    record_fused_timing, FusedPairResult, MAX_FUSED_INPUT_POSITIONS,
+};
 
 use std::cell::RefCell;
 use std::ffi::{c_char, c_int, c_void, CStr};

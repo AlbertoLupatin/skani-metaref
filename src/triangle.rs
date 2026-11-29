@@ -165,25 +165,30 @@ pub fn triangle(command_params: CommandParams, mut sketch_params: SketchParams) 
             let mut batch = chain::TiledPairs::new();
             let mut emit = record_result;
             let indices: Vec<_> = (0..ref_sketches.len() - 1).collect();
-            for queries in indices.chunks(chain::QUERY_WINDOW_SIZE) {
-                let candidates = queries.par_iter().map(|&i| {
+            let width = batch.screening_lookahead(ref_sketches.len());
+            for lookahead in indices.chunks(width) {
+                let candidates = lookahead.par_iter().map(|&i| {
                     let refs = screening_refs(i).into_iter().filter(|&j| j > i).collect();
                     (i, refs)
-                }).collect();
-                chain::for_each_candidate_window(candidates, |i, j| {
-                    batch.push((i, j), chain::TiledPair {
-                        reference: &ref_sketches[i],
-                        query: &ref_sketches[j],
-                        reference_flat: &flats[i],
-                        query_flat: &flats[j],
-                        map_params: pair_params(i),
-                    }, &mut emit);
-                });
-                for &i in queries {
-                    if (i + 1) % 100 == 0 {
-                        batch.flush(&mut emit);
+                }).collect::<Vec<_>>();
+                let mut candidates = candidates.into_iter();
+                for queries in lookahead.chunks(chain::QUERY_WINDOW_SIZE) {
+                    let window = candidates.by_ref().take(queries.len());
+                    chain::for_each_candidate_window(window, |i, j| {
+                        batch.push((i, j), chain::TiledPair {
+                            reference: &ref_sketches[i],
+                            query: &ref_sketches[j],
+                            reference_flat: &flats[i],
+                            query_flat: &flats[j],
+                            map_params: pair_params(i),
+                        }, &mut emit);
+                    });
+                    for &i in queries {
+                        if (i + 1) % 100 == 0 {
+                            batch.flush(&mut emit);
+                        }
+                        finish_query();
                     }
-                    finish_query();
                 }
             }
             batch.flush(&mut emit);

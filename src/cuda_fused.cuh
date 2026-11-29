@@ -1,5 +1,8 @@
 // Included by cuda.cu so the fused path shares the exact lookup and chaining device routines.
 #include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdlib>
 #include <vector>
 
 struct FusedPosition {
@@ -356,6 +359,110 @@ enum FusedBuffer {
     F_SUMMARIES, F_TOTALS, F_CHAIN_ANCHORS, F_ANCHORS, F_KEEP, F_CHUNK_ENDS, F_BUFFER_COUNT
 };
 
+enum FusedTimingPhase {
+    F_UPLOAD, F_LOOKUP_TIME, F_PLAN_TIME, F_EXPAND_TIME, F_CHAIN_TIME,
+    F_SUMMARY_DOWNLOAD, F_RESULT_DOWNLOAD, F_TIMING_PHASES
+};
+
+struct FusedTimings {
+    uint64_t upload_ns, lookup_ns, plan_ns, expand_ns, chain_ns;
+    uint64_t summary_download_ns, result_download_ns, timed_tiles, dropped_samples;
+};
+
+static std::atomic<uint64_t> fused_timing_ns[F_TIMING_PHASES]{};
+static std::atomic<uint64_t> fused_timed_tiles{};
+static std::atomic<uint64_t> fused_dropped_samples{};
+
+extern "C" void skani_cuda_fused_timings(FusedTimings *output) {
+    *output = {
+        fused_timing_ns[F_UPLOAD].load(std::memory_order_relaxed),
+        fused_timing_ns[F_LOOKUP_TIME].load(std::memory_order_relaxed),
+        fused_timing_ns[F_PLAN_TIME].load(std::memory_order_relaxed),
+        fused_timing_ns[F_EXPAND_TIME].load(std::memory_order_relaxed),
+        fused_timing_ns[F_CHAIN_TIME].load(std::memory_order_relaxed),
+        fused_timing_ns[F_SUMMARY_DOWNLOAD].load(std::memory_order_relaxed),
+        fused_timing_ns[F_RESULT_DOWNLOAD].load(std::memory_order_relaxed),
+        fused_timed_tiles.load(std::memory_order_relaxed),
+        fused_dropped_samples.load(std::memory_order_relaxed),
+    };
+}
+
+struct FusedTimingEvents {
+    cudaEvent_t marks[F_TIMING_PHASES]{};
+
+    ~FusedTimingEvents() {
+        for (cudaEvent_t event : marks) {
+            if (event != nullptr) cudaEventDestroy(event);
+        }
+    }
+
+    bool ensure(unsigned count) {
+        for (unsigned i = 0; i < count; ++i) {
+            if (marks[i] == nullptr && cudaEventCreate(&marks[i]) != cudaSuccess) {
+                cudaGetLastError();
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
+class FusedTimer {
+    FusedTimingEvents *events = nullptr;
+    bool active = false;
+
+    static bool requested() {
+        static const bool enabled = [] {
+            const char *flag = std::getenv("SKANI_GPU_TIMING");
+            return flag != nullptr && flag[0] == '1' && flag[1] == '\0';
+        }();
+        return enabled;
+    }
+
+    bool accumulate(unsigned first_phase, unsigned count) {
+        if (!active || cudaEventSynchronize(events->marks[count]) != cudaSuccess) return false;
+        uint64_t elapsed_ns[F_TIMING_PHASES]{};
+        for (unsigned i = 0; i < count; ++i) {
+            float elapsed_ms = 0;
+            if (cudaEventElapsedTime(&elapsed_ms, events->marks[i], events->marks[i + 1])
+                != cudaSuccess) return false;
+            const double ns = static_cast<double>(elapsed_ms) * 1e6;
+            if (!std::isfinite(ns) || ns < 0 || ns >= static_cast<double>(UINT64_MAX)) return false;
+            elapsed_ns[i] = static_cast<uint64_t>(ns);
+        }
+        for (unsigned i = 0; i < count; ++i) {
+            fused_timing_ns[first_phase + i].fetch_add(elapsed_ns[i], std::memory_order_relaxed);
+        }
+        return true;
+    }
+
+public:
+    explicit FusedTimer(unsigned mark_count) {
+        if (!requested()) return;
+        static thread_local FusedTimingEvents scratch;
+        events = &scratch;
+        active = events->ensure(mark_count);
+    }
+
+    void mark(unsigned i) {
+        // The CUDA file uses the per-thread default stream for kernels and copies.
+        if (active && cudaEventRecord(events->marks[i]) != cudaSuccess) {
+            cudaGetLastError();
+            active = false;
+        }
+    }
+
+    void finish(unsigned first_phase, unsigned count, bool tile) {
+        if (events == nullptr) return;
+        if (!accumulate(first_phase, count)) {
+            cudaGetLastError();
+            fused_dropped_samples.fetch_add(1, std::memory_order_relaxed);
+        } else if (tile) {
+            fused_timed_tiles.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+};
+
 static size_t fused_output_size(uint32_t compact) {
     return compact ? sizeof(CompactFusedOutput) : sizeof(FusedOutput);
 }
@@ -403,6 +510,8 @@ extern "C" int skani_cuda_fused_tile(DeviceBuffer *buffers, const FusedTileInput
     }
     const void *uploads[] = {input->keys, input->offsets, input->ref_positions, input->query_positions,
                              input->sketches, input->pairs, work_starts.data()};
+    FusedTimer timer(7);
+    timer.mark(0);
     for (unsigned index = 0; index <= F_WORK_STARTS; ++index) {
         if (sizes[index] == 0) continue;
         cudaError_t status = cudaMemcpy(buffers[index].data, uploads[index], sizes[index], cudaMemcpyHostToDevice);
@@ -410,6 +519,7 @@ extern "C" int skani_cuda_fused_tile(DeviceBuffer *buffers, const FusedTileInput
     }
     cudaError_t status = cudaMemset(buffers[F_TOTALS].data, 0, sizes[F_TOTALS]);
     if (status != cudaSuccess) return status;
+    timer.mark(1);
     FusedDeviceTile tile {
         static_cast<const uint32_t *>(buffers[F_KEYS].data),
         static_cast<const uint32_t *>(buffers[F_OFFSETS].data),
@@ -431,9 +541,11 @@ extern "C" int skani_cuda_fused_tile(DeviceBuffer *buffers, const FusedTileInput
     fused_lookup<<<grid, tile_threads>>>(tile);
     status = cudaGetLastError();
     if (status != cudaSuccess) return status;
+    timer.mark(2);
     fused_plan<<<input->pair_count, tile_threads>>>(tile);
     status = cudaGetLastError();
     if (status != cudaSuccess) return status;
+    timer.mark(3);
     if (input->compact) {
         fused_expand<CompactFusedOutput><<<grid, tile_threads>>>(tile);
     } else {
@@ -441,6 +553,7 @@ extern "C" int skani_cuda_fused_tile(DeviceBuffer *buffers, const FusedTileInput
     }
     status = cudaGetLastError();
     if (status != cudaSuccess) return status;
+    timer.mark(4);
     // Spread independent chunks across CTAs without provisioning for every
     // possible singleton chunk. Extra chunks stride across the same CTAs.
     const unsigned chain_groups = std::min<size_t>((largest_query - 1) / 2048 + 1, 16);
@@ -452,7 +565,12 @@ extern "C" int skani_cuda_fused_tile(DeviceBuffer *buffers, const FusedTileInput
     }
     status = cudaGetLastError();
     if (status != cudaSuccess) return status;
-    return cudaMemcpy(summaries, tile.summaries, sizes[F_SUMMARIES], cudaMemcpyDeviceToHost);
+    timer.mark(5);
+    status = cudaMemcpy(summaries, tile.summaries, sizes[F_SUMMARIES], cudaMemcpyDeviceToHost);
+    if (status != cudaSuccess) return status;
+    timer.mark(6);
+    timer.finish(F_UPLOAD, 6, true);
+    return cudaSuccess;
 }
 
 extern "C" int skani_cuda_fused_copy(DeviceBuffer *buffers, const FusedTileOutput *output) {
@@ -460,6 +578,9 @@ extern "C" int skani_cuda_fused_copy(DeviceBuffer *buffers, const FusedTileOutpu
     const unsigned slots[] = {F_ANCHORS, F_KEEP, F_CHUNK_ENDS};
     const size_t sizes[] = {output->anchor_count * fused_output_size(output->compact), output->keep_count * sizeof(uint8_t),
                             output->chunk_count * sizeof(uint32_t)};
+    if (sizes[0] == 0 && sizes[1] == 0 && sizes[2] == 0) return cudaSuccess;
+    FusedTimer timer(2);
+    timer.mark(0);
     for (unsigned index = 0; index < 3; ++index) {
         if (sizes[index] == 0) continue;
         if (sizes[index] > buffers[slots[index]].capacity) return cudaErrorInvalidValue;
@@ -467,5 +588,7 @@ extern "C" int skani_cuda_fused_copy(DeviceBuffer *buffers, const FusedTileOutpu
                                          sizes[index], cudaMemcpyDeviceToHost);
         if (status != cudaSuccess) return status;
     }
+    timer.mark(1);
+    timer.finish(F_RESULT_DOWNLOAD, 1, false);
     return cudaSuccess;
 }

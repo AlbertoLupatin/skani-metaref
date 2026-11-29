@@ -16,6 +16,15 @@ const MAX_TILE_ANCHOR_WORK_ITEMS: usize = 4_000_000;
 pub(crate) const QUERY_WINDOW_SIZE: usize = 4;
 const REFERENCE_WINDOW_SIZE: usize = 8;
 const MAX_TILE_PAIRS: usize = QUERY_WINDOW_SIZE * REFERENCE_WINDOW_SIZE;
+const MAX_SCREENING_WORKERS: usize = 64;
+const MAX_SCREENING_CANDIDATES: usize = 1_000_000;
+
+fn screening_lookahead(threads: usize, reference_count: usize) -> usize {
+    let by_memory = MAX_SCREENING_CANDIDATES / reference_count.max(1);
+    let width = threads.min(MAX_SCREENING_WORKERS).min(by_memory);
+    // Preserve the original four-query traversal across lookahead boundaries.
+    (width / QUERY_WINDOW_SIZE).max(1) * QUERY_WINDOW_SIZE
+}
 
 static LOOKUP_LAUNCHES: AtomicUsize = AtomicUsize::new(0);
 static LOOKUP_MULTIPAIR: AtomicUsize = AtomicUsize::new(0);
@@ -42,7 +51,7 @@ pub(super) fn print_counts() {
 /// Visits screened pairs in small windows on both axes to reuse the GPU keys
 /// for query and reference sketches. Empty windows are skipped.
 pub(crate) fn for_each_candidate_window(
-    candidates: Vec<(usize, Vec<usize>)>,
+    candidates: impl IntoIterator<Item = (usize, Vec<usize>)>,
     mut emit: impl FnMut(usize, usize),
 ) {
     let mut candidates: Vec<_> = candidates.into_iter()
@@ -154,6 +163,10 @@ impl<'a, Label: Send> TiledPairs<'a, Label> {
             sketch_ids: FxHashSet::default(),
             fused: fused_cuda_enabled(),
         }
+    }
+
+    pub(crate) fn screening_lookahead(&self, reference_count: usize) -> usize {
+        screening_lookahead(rayon::current_num_threads(), reference_count)
     }
 
     pub(crate) fn push(
@@ -297,7 +310,18 @@ impl<'a, Label: Send> TiledPairs<'a, Label> {
 
 #[cfg(test)]
 mod tests {
-    use super::for_each_candidate_window;
+    use super::{for_each_candidate_window, screening_lookahead};
+
+    #[test]
+    fn screening_lookahead_preserves_windows_and_caps_candidate_storage() {
+        assert_eq!(screening_lookahead(1, 10), 4);
+        assert_eq!(screening_lookahead(7, 10), 4);
+        assert_eq!(screening_lookahead(14, 10), 12);
+        assert_eq!(screening_lookahead(100, 10), 64);
+        assert_eq!(screening_lookahead(64, 150_000), 4);
+        assert_eq!(screening_lookahead(64, 80_000), 12);
+        assert_eq!(screening_lookahead(64, 2_000_000), 4);
+    }
 
     #[test]
     fn candidate_windows_group_sparse_lists_without_dropping_pairs() {

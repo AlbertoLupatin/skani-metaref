@@ -197,3 +197,25 @@ In a one-thread CPU profile of 3,600 nominal comparisons using repeated E. coli
 fixtures, chaining DP and partitioning accounted for about 36% of comparison
 wall time, and seed lookup plus match recording accounted for about 8%.
 Both percentages were measured on the CPU.
+
+### Fused stage timings
+
+Set `SKANI_GPU_TIMING=1` in a separate fused run to report cumulative
+milliseconds on stderr. Keep the flag unset when comparing end-to-end wall
+times because collecting CUDA events adds overhead.
+
+```bash
+SKANI_GPU=1 SKANI_GPU_STAGE=fused SKANI_GPU_TIMING=1 \
+  target/release/skani dist -t 32 -s 0.01 --min-af 0 \
+  --ql query.list --rl ref.list > fused.tsv 2> fused-timing.log
+```
+
+The CUDA events cover upload, lookup, planning, anchor expansion, chaining,
+and the two download phases. The host CUDA API wall time includes the
+time spent waiting in the native calls, so it overlaps the event times.
+The host pack and wire unpack totals measure sketch metadata packing and
+result validation and decoding. The CPU tile tail measures the elapsed time
+to rebuild anchors and partitions and finish ANI/AF, including any CPU
+fallbacks within a scheduled tile. The rebuild and finish-ANI worker times
+sum across Rayon workers and can exceed the tile tail wall time. Use the
+sampled tile and dropped sample counts to check event coverage.

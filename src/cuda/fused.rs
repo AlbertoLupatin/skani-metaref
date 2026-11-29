@@ -7,6 +7,9 @@ use crate::types::SeedPosition;
 use std::cell::RefCell;
 use std::ffi::{c_int, c_void};
 use std::mem::size_of;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::OnceLock;
+use std::time::Instant;
 
 /// Bounds allocations and keeps all tile-global offsets within the native u32 ABI.
 const MAX_TILE_WORK: usize = 4_000_000;
@@ -346,6 +349,61 @@ struct FusedTileOutput {
     compact: u32,
 }
 
+#[derive(Default)]
+#[repr(C)]
+struct FusedTimings {
+    upload_ns: u64,
+    lookup_ns: u64,
+    plan_ns: u64,
+    expand_ns: u64,
+    chain_ns: u64,
+    summary_download_ns: u64,
+    result_download_ns: u64,
+    timed_tiles: u64,
+    dropped_samples: u64,
+}
+
+static HOST_PACK_NS: AtomicU64 = AtomicU64::new(0);
+static HOST_API_NS: AtomicU64 = AtomicU64::new(0);
+static HOST_UNPACK_NS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn fused_timing_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("SKANI_GPU_TIMING").as_deref() == Ok("1"))
+}
+
+pub(crate) fn record_fused_timing(counter: &AtomicU64, start: Option<Instant>) {
+    if let Some(start) = start {
+        counter.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+    }
+}
+
+pub(crate) fn print_fused_timing(label: &str, ns: u64) {
+    eprintln!("skani: CUDA fused timing {}: {:.3} ms", label, ns as f64 / 1_000_000.0);
+}
+
+pub(crate) fn print_fused_api_timings() {
+    let mut events = FusedTimings::default();
+    // The native function writes a cumulative by-value snapshot to this buffer.
+    unsafe { skani_cuda_fused_timings(&mut events) };
+    for (label, ns) in [
+        ("host pack wall", HOST_PACK_NS.load(Relaxed)),
+        ("host CUDA API wall", HOST_API_NS.load(Relaxed)),
+        ("host wire unpack wall", HOST_UNPACK_NS.load(Relaxed)),
+        ("event upload", events.upload_ns),
+        ("event lookup", events.lookup_ns),
+        ("event plan", events.plan_ns),
+        ("event expand", events.expand_ns),
+        ("event chain", events.chain_ns),
+        ("event summary download", events.summary_download_ns),
+        ("event result download", events.result_download_ns),
+    ] {
+        print_fused_timing(label, ns);
+    }
+    eprintln!("skani: CUDA fused timing event tiles sampled: {}", events.timed_tiles);
+    eprintln!("skani: CUDA fused timing event samples dropped: {}", events.dropped_samples);
+}
+
 extern "C" {
     fn skani_cuda_fused_tile(
         buffers: *mut DeviceBuffer,
@@ -353,6 +411,7 @@ extern "C" {
         summaries: *mut FusedSummary,
     ) -> c_int;
     fn skani_cuda_fused_copy(buffers: *mut DeviceBuffer, output: *const FusedTileOutput) -> c_int;
+    fn skani_cuda_fused_timings(output: *mut FusedTimings);
 }
 
 thread_local! {
@@ -388,7 +447,10 @@ pub(crate) fn fused_pairs(
     if fragment_length == 0 {
         return Err("CUDA fused tile requires a positive fragment length".into());
     }
+    let timing = fused_timing_enabled();
+    let pack_start = timing.then(Instant::now);
     let packed = PackedTile::new(sketches, pairs, config.band as usize)?;
+    record_fused_timing(&HOST_PACK_NS, pack_start);
     let query_work_count = packed
         .pairs
         .iter()
@@ -426,8 +488,10 @@ pub(crate) fn fused_pairs(
         let mut buffers = buffers.borrow_mut();
         // The packed ranges point into immutable host slices that remain alive
         // throughout both synchronous native calls.
+        let api_start = timing.then(Instant::now);
         let status =
             unsafe { skani_cuda_fused_tile(buffers.as_mut_ptr(), &input, summaries.as_mut_ptr()) };
+        record_fused_timing(&HOST_API_NS, api_start);
         check(status, "running GPU-resident anchors and chaining")?;
 
         let mut keep_start = 0;
@@ -469,9 +533,12 @@ pub(crate) fn fused_pairs(
             compact: input.compact,
         };
         // Each destination is writable for the exact compact length passed to CUDA.
+        let api_start = timing.then(Instant::now);
         let status = unsafe { skani_cuda_fused_copy(buffers.as_mut_ptr(), &output) };
+        record_fused_timing(&HOST_API_NS, api_start);
         check(status, "copying anchored CUDA chaining results")?;
 
+        let unpack_start = timing.then(Instant::now);
         let pairs = summaries
             .into_iter()
             .zip(&packed.pairs)
@@ -488,6 +555,7 @@ pub(crate) fn fused_pairs(
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
+        record_fused_timing(&HOST_UNPACK_NS, unpack_start);
         Ok(FusedTile {
             pairs,
             upload_bytes: packed.upload_bytes(),

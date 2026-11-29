@@ -216,8 +216,13 @@ pub fn dist(command_params: CommandParams, mut sketch_params: SketchParams) {
         {
             let mut batch = chain::TiledPairs::new();
             let mut emit = record_result;
-            for queries in js.chunks(chain::QUERY_WINDOW_SIZE) {
-                let candidates = queries.par_iter().map(|&j| {
+            let width = if command_params.screen {
+                batch.screening_lookahead(ref_sketches.len())
+            } else {
+                chain::QUERY_WINDOW_SIZE
+            };
+            for lookahead in js.chunks(width) {
+                let candidates = lookahead.par_iter().map(|&j| {
                     let references = if command_params.screen {
                         screening_refs(j).into_iter().collect()
                     } else {
@@ -226,22 +231,26 @@ pub fn dist(command_params: CommandParams, mut sketch_params: SketchParams) {
                             .collect()
                     };
                     (j, references)
-                }).collect();
-                chain::for_each_candidate_window(candidates, |j, i| {
-                    batch.push((), chain::TiledPair {
-                        reference: &ref_sketches[i],
-                        query: &query_sketches[j],
-                        reference_flat: &ref_flats[i],
-                        query_flat: &query_flats[j],
-                        map_params: pair_params(i),
-                    }, &mut emit);
-                });
-                for &j in queries {
-                    // Commit this block before progress reporting can write it.
-                    if (j + 1) % 100 == 0 {
-                        batch.flush(&mut emit);
+                }).collect::<Vec<_>>();
+                let mut candidates = candidates.into_iter();
+                for queries in lookahead.chunks(chain::QUERY_WINDOW_SIZE) {
+                    let window = candidates.by_ref().take(queries.len());
+                    chain::for_each_candidate_window(window, |j, i| {
+                        batch.push((), chain::TiledPair {
+                            reference: &ref_sketches[i],
+                            query: &query_sketches[j],
+                            reference_flat: &ref_flats[i],
+                            query_flat: &query_flats[j],
+                            map_params: pair_params(i),
+                        }, &mut emit);
+                    });
+                    for &j in queries {
+                        // Commit this block before progress reporting can write it.
+                        if (j + 1) % 100 == 0 {
+                            batch.flush(&mut emit);
+                        }
+                        finish_query();
                     }
-                    finish_query();
                 }
             }
             batch.flush(&mut emit);
