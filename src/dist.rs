@@ -113,7 +113,7 @@ pub fn dist(command_params: CommandParams, mut sketch_params: SketchParams) {
     let tiled = false;
     let profile = Profile::new(command_params.screen);
     let profile = if tiled && profile.is_some() {
-        warn!("SKANI_PROFILE per-pair timings are unavailable in tiled mode");
+        warn!("SKANI_PROFILE per-pair timings are unavailable in batched CUDA modes");
         None
     } else {
         profile

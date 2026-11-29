@@ -157,6 +157,7 @@ enum CudaStage {
     Lookup,
     Both,
     Tiled,
+    Fused,
 }
 
 #[cfg(any(feature = "cli", feature = "cuda"))]
@@ -171,7 +172,8 @@ fn cuda_stage() -> Result<Option<CudaStage>, String> {
             Ok("lookup") => CudaStage::Lookup,
             Ok("both") => CudaStage::Both,
             Ok("tiled") => CudaStage::Tiled,
-            _ => return Err("SKANI_GPU_STAGE must be chain, lookup, both, or tiled".into()),
+            Ok("fused") => CudaStage::Fused,
+            _ => return Err("SKANI_GPU_STAGE must be chain, lookup, both, tiled, or fused".into()),
         };
         Ok(Some(stage))
     })
@@ -206,13 +208,23 @@ pub fn cuda_counts() -> (usize, usize) {
 pub(crate) fn tiled_cuda_enabled() -> bool {
     matches!(
         cuda_stage().unwrap_or_else(|err| panic!("{}", err)),
-        Some(CudaStage::Tiled)
+        Some(CudaStage::Tiled | CudaStage::Fused)
+    )
+}
+
+#[cfg(feature = "cuda")]
+fn fused_cuda_enabled() -> bool {
+    matches!(
+        cuda_stage().unwrap_or_else(|err| panic!("{}", err)),
+        Some(CudaStage::Fused)
     )
 }
 
 #[cfg(all(feature = "cli", feature = "cuda"))]
 pub fn print_cuda_tiled_counts() {
-    if tiled_cuda_enabled() {
+    if fused_cuda_enabled() {
+        tiled::print_fused_counts();
+    } else if tiled_cuda_enabled() {
         tiled::print_counts();
     }
 }
@@ -810,6 +822,11 @@ impl FlatSeeds {
             po_positions,
             rank_of_entry,
         }
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn repeat_square_sum(&self) -> u64 {
+        self.repeat_square_sum
     }
 
     pub fn kmers(&self) -> &[SeedBits] {
@@ -1899,28 +1916,32 @@ impl CudaChainBatch {
 
         self.origins.into_iter().zip(self.offsets.windows(2)).map(|(origin, bounds)| {
             let chunk_steps = &steps[bounds[0] as usize..bounds[1] as usize];
-            let mut pointer_vec = Vec::with_capacity(chunk_steps.len());
-            let mut score_vec = Vec::with_capacity(chunk_steps.len());
-            let mut chain_part = ChainPart::with_capacity(chunk_steps.len());
-            // Replay the integer CPU DP's pushes and unions in the same order.
-            for (index, step) in chunk_steps.iter().enumerate() {
-                let previous = step.previous as usize;
-                chain_part.push(index);
-                if previous != index {
-                    chain_part.union(index, previous);
-                }
-                pointer_vec.push(previous);
-                score_vec.push(step.score as f64);
-            }
-            let result = ChainingResult {
-                pointer_vec,
-                chain_part,
-                score_vec,
-                num_chunks: origin.num_chunks,
-            };
+            let result = replay_cuda_steps(chunk_steps.iter().copied(), origin.num_chunks);
             (origin.pair, origin.chunk, result)
         }).collect()
     }
+}
+
+#[cfg(feature = "cuda")]
+fn replay_cuda_steps(
+    steps: impl ExactSizeIterator<Item = crate::cuda::ChainStep>,
+    num_chunks: usize,
+) -> ChainingResult {
+    let len = steps.len();
+    let mut pointer_vec = Vec::with_capacity(len);
+    let mut score_vec = Vec::with_capacity(len);
+    let mut chain_part = ChainPart::with_capacity(len);
+    // Replay the integer CPU DP's pushes and unions in the same order.
+    for (index, step) in steps.enumerate() {
+        let previous = step.previous as usize;
+        chain_part.push(index);
+        if previous != index {
+            chain_part.union(index, previous);
+        }
+        pointer_vec.push(previous);
+        score_vec.push(step.score as f64);
+    }
+    ChainingResult { pointer_vec, chain_part, score_vec, num_chunks }
 }
 
 fn chain_anchors_ani(

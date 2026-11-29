@@ -12,6 +12,7 @@ fn main() {
         println!("cargo:rerun-if-env-changed={name}");
     }
     println!("cargo:rerun-if-changed=src/cuda.cu");
+    println!("cargo:rerun-if-changed=src/cuda_fused.cuh");
 
     let cuda_home = env::var_os("CUDA_HOME")
         .or_else(|| env::var_os("CUDA_PATH"))

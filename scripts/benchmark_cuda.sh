@@ -5,8 +5,8 @@ export LC_ALL=C
 usage() {
     cat <<'USAGE'
 Usage:
-  benchmark_cuda.sh [--stage chain|lookup|both|tiled] [--stock STOCK] [--cpu-only] CANDIDATE THREADS PIGZ_THREADS OUTPUT dist QUERY_LIST REF_LIST
-  benchmark_cuda.sh [--stage chain|lookup|both|tiled] [--stock STOCK] [--cpu-only] CANDIDATE THREADS PIGZ_THREADS OUTPUT triangle INPUT_LIST
+  benchmark_cuda.sh [--stage chain|lookup|both|tiled|fused] [--stock STOCK] [--cpu-only] CANDIDATE THREADS PIGZ_THREADS OUTPUT dist QUERY_LIST REF_LIST
+  benchmark_cuda.sh [--stage chain|lookup|both|tiled|fused] [--stock STOCK] [--cpu-only] CANDIDATE THREADS PIGZ_THREADS OUTPUT triangle INPUT_LIST
 
 CANDIDATE is the CUDA-enabled skani path or command. --stage overrides
 SKANI_GPU_STAGE, which defaults to chain. --stock adds an unmodified skani
@@ -28,7 +28,7 @@ while (( $# )); do
     case $1 in
         --cpu-only) cpu_only=1; shift ;;
         --stage)
-            (( $# > 1 )) || die '--stage requires chain, lookup, both, or tiled.'
+            (( $# > 1 )) || die '--stage requires chain, lookup, both, tiled, or fused.'
             stage=$2
             shift 2
             ;;
@@ -54,7 +54,7 @@ resolve_binary() {
 }
 
 case $stage in
-    chain|lookup|both|tiled) ;;
+    chain|lookup|both|tiled|fused) ;;
     *) die "Unknown CUDA stage: $stage" ;;
 esac
 
@@ -118,6 +118,8 @@ timing_fields=(
     cuda_tile_lookup_launches cuda_tile_lookup_multipair_launches
     cuda_tile_lookup_query_keys cuda_tile_lookup_hits cuda_tile_lookup_sketch_arrays
     cuda_tile_chain_launches cuda_tile_chain_multipair_launches
+    cuda_fused_launches cuda_fused_multipair_launches cuda_fused_pairs cuda_fused_fallback_pairs
+    cuda_fused_bytes_uploaded cuda_fused_bytes_downloaded
 )
 write_timing_row() {
     local IFS=$'\t'
@@ -138,6 +140,8 @@ run_skani() {
     local label=$1 binary=$2 enable_gpu=$3 elapsed rate lookups=0 chunks=0 gpu_stage=-
     local lookup_launches=0 lookup_multipair=0 query_keys=0 hits=0 sketch_arrays=0
     local chain_launches=0 chain_multipair=0
+    local fused_launches=0 fused_multipair=0 fused_pairs=0 fused_fallback=0
+    local fused_upload=0 fused_download=0
     local dir=$run_dir/$label
     mkdir -- "$dir"
     printf 'Running %s\n' "$label" >&2
@@ -180,6 +184,21 @@ run_skani() {
                 die 'Tiled GPU counters are inconsistent.'
             fi
         fi
+        if [[ $stage == fused ]]; then
+            fused_launches=$(read_gpu_counter 'fused launches completed' "$dir/skani.log")
+            fused_multipair=$(read_gpu_counter 'fused multipair launches completed' "$dir/skani.log")
+            fused_pairs=$(read_gpu_counter 'fused pairs completed' "$dir/skani.log")
+            fused_fallback=$(read_gpu_counter 'fused fallback pairs' "$dir/skani.log")
+            fused_upload=$(read_gpu_counter 'fused bytes uploaded' "$dir/skani.log")
+            fused_download=$(read_gpu_counter 'fused bytes downloaded' "$dir/skani.log")
+            if (( fused_multipair == 0 || fused_pairs < 2 )); then
+                die 'Fused mode requires a completed multipair fused dispatch.'
+            fi
+            if (( fused_multipair > fused_launches || fused_multipair > fused_pairs / 2 || fused_pairs > lookups
+                  || fused_pairs + fused_fallback > nominal_pairs || fused_upload == 0 || fused_download == 0 )); then
+                die 'Fused GPU counters are inconsistent.'
+            fi
+        fi
     fi
     read -r elapsed < "$dir/elapsed.txt"
     rate=$(awk -v seconds="$elapsed" -v pairs="$nominal_pairs" 'BEGIN {
@@ -187,6 +206,7 @@ run_skani() {
     }')
     write_timing_row "$label" "$gpu_stage" "$elapsed" "$nominal_pairs" "$rate" "$lookups" "$chunks" \
         "$lookup_launches" "$lookup_multipair" "$query_keys" "$hits" "$sketch_arrays" "$chain_launches" "$chain_multipair" \
+        "$fused_launches" "$fused_multipair" "$fused_pairs" "$fused_fallback" "$fused_upload" "$fused_download" \
         | tee -a "$report"
 }
 

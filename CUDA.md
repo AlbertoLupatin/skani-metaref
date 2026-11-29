@@ -1,9 +1,9 @@
-# Experimental CUDA chaining and seed lookup
+# Experimental CUDA seed lookup, anchors, and chaining
 
-The MetaRef fork can offload chaining and seed-key lookup to an NVIDIA GPU
-for `dist` and `triangle`. Sketch loading, marker screening, anchor construction,
-chain traceback, ANI and AF calculation, and output remain on the CPU. Device
-transfers and synchronization contribute to the end-to-end runtime.
+The MetaRef fork can offload parts of `dist` and `triangle` to an NVIDIA GPU.
+Sketch loading, marker screening, chain traceback, ANI and AF calculation, and
+output run on the CPU. Device transfers and synchronization contribute to the
+end-to-end runtime.
 
 ## Build and run
 
@@ -15,7 +15,7 @@ The CPU build requires no CUDA toolkit.
 ```bash
 cargo build --locked --release --features cuda
 set -o pipefail
-SKANI_GPU=1 SKANI_GPU_STAGE=tiled target/release/skani dist -t 32 -s 0.01 --min-af 0 \
+SKANI_GPU=1 SKANI_GPU_STAGE=fused target/release/skani dist -t 32 -s 0.01 --min-af 0 \
   --ql query.list --rl ref.list | pigz -p 4 > block.tsv.gz
 ```
 
@@ -38,6 +38,7 @@ to `0`. With `SKANI_GPU=1`, use `SKANI_GPU_STAGE` to choose the work.
 | `lookup` | Exact seed-key lookup |
 | `both` | Chaining and seed-key lookup, submitted per pair |
 | `tiled` | Seed-key lookup and chaining across batches of screened pairs |
+| `fused` | Seed-key lookup, anchor construction, and chaining on the device for eligible pairs |
 
 Anchor chunks outside the GPU chaining implementation's supported range
 use CPU chaining in every mode that enables GPU chaining. GPU chaining
@@ -72,6 +73,40 @@ index payload. These estimates cover returned indices and exclude metadata,
 uploads, and chaining transfers. Tiling aims to reduce repeated uploads and
 per-pair launch costs. End-to-end throughput depends on the block measured.
 
+Fused mode uses the same screened tiles, adds a cap of 8 million unique seed
+positions, and groups pairs with matching chaining and fragment settings. The
+tile uploads seed keys, occurrence offsets, and positions for each sketch's
+effective reference or query role. The GPU keeps matches and expanded anchors
+on the device through chaining DP. The CPU receives anchor records, kept-query
+flags, chunk ends, and pair summaries for traceback and ANI/AF.
+
+Each compact anchor record uses 8 bytes. It holds two 16-bit seed indices, a
+26-bit nonnegative DP score, and a 6-bit backward predecessor distance within
+the chunk. A tile uses this format when all effective sketches have at most
+65,536 seed occurrences and the DP score bound fits in 26 bits. Other
+eligible tiles use 16-byte records with full-width seed indices, scores, and
+predecessors. Pairs that exceed the device workspace limits, contain multiple
+matched query occurrences at a single coordinate, or exceed the device's
+integer range use the CPU comparison path.
+
+A host CUDA shim checked output parity and counted copy payloads for a
+624-pair `dist` block with 104 queries and six references. Both lists
+repeated saved sketches for the included E. coli K12 and W fixtures. The run
+used four skani threads and `-s 0.01 --min-af 0`. Fused mode used compact
+records for all 624 pairs with zero CPU fallbacks.
+
+| Stage | Host to device | Device to host | Total bytes |
+| --- | ---: | ---: | ---: |
+| `tiled` | 431,559,768 | 360,406,256 | 791,966,024 |
+| `fused` | 226,251,376 | 221,292,396 | 447,543,772 |
+
+Fused mode reduced total copy payload by 43.5% on this fixture. It removes the
+separate hit downloads and anchor uploads. Payload reduction depends on the
+input's sketch reuse and seed repetition. The shim also checked `dist`
+and `triangle` ANI/AF parity for both record formats, including a sketch
+with more than 65,536 seed occurrences. Measure H100 throughput with the
+benchmark below.
+
 ## Benchmark on the GPU node
 
 Run both paths in the same allocation using the same saved sketch lists,
@@ -91,24 +126,24 @@ printf '%s\n' test_files/e.coli-K12.fasta test_files/e.coli-o157.fasta \
   test_files/e.coli-W.fasta > "$smoke/fasta.list"
 target/release/skani sketch -t 2 -l "$smoke/fasta.list" -o "$smoke/sketches"
 find "$smoke/sketches" -type f -name '*.sketch' > "$smoke/sketch.list"
-scripts/benchmark_cuda.sh --stage tiled target/release/skani 2 1 "$smoke" \
+scripts/benchmark_cuda.sh --stage fused target/release/skani 2 1 "$smoke" \
   dist "$smoke/sketch.list" "$smoke/sketch.list"
-scripts/benchmark_cuda.sh --stage tiled target/release/skani 2 1 "$smoke" \
+scripts/benchmark_cuda.sh --stage fused target/release/skani 2 1 "$smoke" \
   triangle "$smoke/sketch.list"
 ```
 
 For production-shaped blocks, use the original query and reference lists.
 Each invocation compares the patched CPU with one selected GPU mode. It
-defaults to `chain`. To measure another mode, pass `--stage lookup` or
-`--stage both` in its own invocation. Use `--stage tiled` to measure
-cross-pair batching. The tiled smoke test uses three sketches so the triangle
+defaults to `chain`. Pass `--stage lookup`, `--stage both`, `--stage tiled`,
+or `--stage fused` to select a different mode. To compare stages, run each
+on the same input lists. The smoke test uses three sketches so the triangle
 has multiple eligible pairs.
 
 ```bash
-scripts/benchmark_cuda.sh --stage tiled target/release/skani 32 4 "$SCRATCH" \
+scripts/benchmark_cuda.sh --stage fused target/release/skani 32 4 "$SCRATCH" \
   dist query.list ref.list
 
-scripts/benchmark_cuda.sh --stage tiled target/release/skani 32 4 "$SCRATCH" \
+scripts/benchmark_cuda.sh --stage fused target/release/skani 32 4 "$SCRATCH" \
   triangle input.list
 ```
 
@@ -124,9 +159,15 @@ reports stage, elapsed wall time, nominal pairs, nominal pairs per second,
 completed CUDA lookups, and completed CUDA chaining chunks. Nominal pairs
 are the list-size cross product for `dist` and n(n-1)/2 for `triangle`,
 before screening. The benchmark requires a positive counter for each
-selected stage. For `both` and `tiled`, both counters must be positive.
-A tiled run also requires at least one successful launch covering multiple
-pairs for each of lookup and chaining. The report includes all tiled launches,
+selected stage. For `both`, `tiled`, and `fused`, both counters must be positive.
+A fused benchmark requires a fused dispatch with accepted results from at
+least two pairs. It records total fused dispatches, multi-pair dispatches,
+accepted GPU pairs, CPU fallback pairs, and payload bytes in both directions.
+CPU fallback covers pairs outside the fusion limits and pairs whose device
+results cannot be used.
+
+A tiled run requires at least one successful launch covering multiple pairs
+for each of lookup and chaining. The report includes all tiled launches,
 multi-pair launches, lookup query keys, hits, and sketch arrays uploaded.
 Each lookup launch counts a logical tile dispatch and can include several
 device kernels. Compare uploaded arrays with two arrays per lookup pair to
@@ -146,10 +187,11 @@ Run a separate invocation with `SKANI_PROFILE=1` to inspect screening,
 anchor construction, chaining, and ANI stage costs. The `lookup_and_record`
 stage is included in `anchors` and measures seed lookup plus CPU recording of
 matches. The `chain_dp` stage is included in `chaining` and measures its
-dynamic-programming step. Tiled mode disables the per-pair profiler because
-the GPU dispatches and CPU work are shared across pairs. Use its launch
-counters and end-to-end wall time. The benchmark runs CPU first, so repeat
-it on the same node to see how warm file caches affect throughput.
+dynamic-programming step. Tiled and fused modes disable the per-pair profiler
+because the GPU dispatches and CPU work are shared across pairs. Use the launch
+counters and end-to-end wall time for those modes. The benchmark runs CPU
+first, so repeat it on the same node to see how warm file caches affect
+throughput.
 
 In a one-thread CPU profile of 3,600 nominal comparisons using repeated E. coli
 fixtures, chaining DP and partitioning accounted for about 36% of comparison

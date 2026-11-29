@@ -1,6 +1,10 @@
 //! Cross-pair scheduling for the experimental CUDA pipeline.
 
 use super::*;
+
+#[path = "fused.rs"]
+mod fused;
+pub(super) use fused::print_fused_counts;
 use crate::cuda::{self, LookupPair};
 use fxhash::FxHashSet;
 use rayon::prelude::*;
@@ -92,6 +96,7 @@ impl<'a> TiledPair<'a> {
 struct WorkBound {
     query_keys: usize,
     input_keys: usize,
+    input_positions: usize,
     anchors: usize,
     query_positions: usize,
 }
@@ -101,13 +106,16 @@ impl WorkBound {
         // A matched key contributes R * Q anchors only when both R and Q are
         // at most band. Also, 2 * R * Q <= R² + Q², including unmatched keys.
         let band_bound = reference.positions.len().min(query.positions.len()).saturating_mul(band);
-        let squares = u128::from(reference.repeat_square_sum) + u128::from(query.repeat_square_sum);
+        let squares = u128::from(reference.repeat_square_sum()) + u128::from(query.repeat_square_sum());
         let square_bound = usize::try_from(squares / 2).unwrap_or(usize::MAX);
         let input_keys = reference.kmers().len()
             .saturating_add(if reference.cuda_id == query.cuda_id { 0 } else { query.kmers().len() });
         Self {
             query_keys: query.kmers().len(),
             input_keys,
+            input_positions: reference.positions.len().saturating_add(
+                if reference.cuda_id == query.cuda_id { 0 } else { query.positions.len() }
+            ),
             anchors: band_bound.min(square_bound),
             query_positions: query.positions.len().saturating_add(query_contigs),
         }
@@ -117,14 +125,16 @@ impl WorkBound {
         Self {
             query_keys: self.query_keys.saturating_add(other.query_keys),
             input_keys: self.input_keys.saturating_add(other.input_keys),
+            input_positions: self.input_positions.saturating_add(other.input_positions),
             anchors: self.anchors.saturating_add(other.anchors),
             query_positions: self.query_positions.saturating_add(other.query_positions),
         }
     }
 
-    fn fits(&self) -> bool {
+    fn fits(&self, fused: bool) -> bool {
         self.query_keys <= cuda::MAX_TILE_QUERY_KEYS
             && self.input_keys <= cuda::MAX_TILE_INPUT_KEYS
+            && (!fused || self.input_positions <= cuda::MAX_FUSED_INPUT_POSITIONS)
             && self.anchors.saturating_add(self.query_positions) <= MAX_TILE_ANCHOR_WORK_ITEMS
     }
 }
@@ -133,6 +143,7 @@ pub(crate) struct TiledPairs<'a, Label> {
     pending: Vec<(Label, TiledPair<'a>, bool)>,
     work: WorkBound,
     sketch_ids: FxHashSet<u64>,
+    fused: bool,
 }
 
 impl<'a, Label: Send> TiledPairs<'a, Label> {
@@ -141,6 +152,7 @@ impl<'a, Label: Send> TiledPairs<'a, Label> {
             pending: Vec::new(),
             work: WorkBound::default(),
             sketch_ids: FxHashSet::default(),
+            fused: fused_cuda_enabled(),
         }
     }
 
@@ -152,26 +164,28 @@ impl<'a, Label: Send> TiledPairs<'a, Label> {
     ) {
         if pair.reference.contig_lengths.is_empty() || pair.query.contig_lengths.is_empty() {
             self.flush(emit);
-            emit(label, pair.run_cpu());
+            self.emit_cpu(label, pair, emit);
             return;
         }
         let switched = anchor_orientation(pair.reference, pair.query);
         let (reference, query) = pair.effective_flats(switched);
         let query_contigs = if switched { pair.reference.contigs.len() } else { pair.query.contigs.len() };
         let work = WorkBound::new(reference, query, query_contigs, pair.map_params.index_chain_band);
-        if !work.fits() || reference.kmers().is_empty() || query.kmers().is_empty() {
+        if !work.fits(self.fused) || reference.kmers().is_empty() || query.kmers().is_empty() {
             self.flush(emit);
-            emit(label, pair.run_cpu());
+            self.emit_cpu(label, pair, emit);
             return;
         }
         let mut additional = work;
         if self.sketch_ids.contains(&reference.cuda_id) {
             additional.input_keys -= reference.kmers().len();
+            additional.input_positions -= reference.positions.len();
         }
         if query.cuda_id != reference.cuda_id && self.sketch_ids.contains(&query.cuda_id) {
             additional.input_keys -= query.kmers().len();
+            additional.input_positions -= query.positions.len();
         }
-        if self.pending.len() == MAX_TILE_PAIRS || !self.work.plus(&additional).fits() {
+        if self.pending.len() == MAX_TILE_PAIRS || !self.work.plus(&additional).fits(self.fused) {
             self.flush(emit);
             additional = work;
         }
@@ -181,6 +195,13 @@ impl<'a, Label: Send> TiledPairs<'a, Label> {
         self.pending.push((label, pair, switched));
     }
 
+    fn emit_cpu(&self, label: Label, pair: TiledPair<'a>, emit: &mut impl FnMut(Label, AniEstResult)) {
+        if self.fused {
+            fused::count_fallback();
+        }
+        emit(label, pair.run_cpu());
+    }
+
     pub(crate) fn flush(&mut self, emit: &mut impl FnMut(Label, AniEstResult)) {
         if self.pending.is_empty() {
             return;
@@ -188,6 +209,10 @@ impl<'a, Label: Send> TiledPairs<'a, Label> {
         let pending = std::mem::take(&mut self.pending);
         let work = std::mem::take(&mut self.work);
         self.sketch_ids.clear();
+        if self.fused {
+            fused::compare_pairs(pending, emit);
+            return;
+        }
         let mut sketches = Vec::new();
         let mut ids = FxHashMap::default();
         let mut add_sketch = |flat: &'a FlatSeeds| {

@@ -183,74 +183,89 @@ static __device__ int warp_max(int score) {
 #endif
 }
 
+static __device__ void store_chain_step(ChainStep &output, ChainStep step, uint32_t) {
+    output = step;
+}
+
+template <class Output>
+static __device__ void store_chain_step(Output &output, ChainStep step, uint32_t index) {
+    output.set_step(step, index);
+}
+
+template <class Output>
+static __device__ void chain_chunk(const ChainAnchor *anchors, size_t count,
+                                   ChainConfig config, Output *steps) {
+    unsigned lane = threadIdx.x % warp_size;
+    // Each lane holds the previous anchor and score for its slot in a 32-anchor ring.
+    ChainAnchor previous_anchor{};
+    int previous_score = 0;
+    for (size_t tile = 0; tile < count; tile += warp_size) {
+        unsigned tile_size = count - tile < warp_size ? count - tile : warp_size;
+        ChainAnchor next{};
+        ChainStep result{};
+        if (lane < tile_size) {
+            next = anchors[tile + lane];
+        }
+        for (unsigned slot = 0; slot < tile_size; ++slot) {
+            uint32_t i = tile + slot;
+            ChainAnchor current{
+                __shfl_sync(full_warp, next.query_pos, slot),
+                __shfl_sync(full_warp, next.ref_pos, slot),
+                __shfl_sync(full_warp, next.ref_contig, slot),
+                __shfl_sync(full_warp, next.tag, slot),
+            };
+            unsigned distance = ((slot - lane - 1) & (warp_size - 1)) + 1;
+            int score = 0;
+            if (distance <= config.band && distance <= i
+                && previous_anchor.ref_contig == current.ref_contig
+                && previous_anchor.tag == current.tag) {
+                // Integer eligibility keeps coordinates, valid gaps, and
+                // selectable scores within the CPU's signed arithmetic.
+                int dq = current.query_pos - previous_anchor.query_pos;
+                int dr = current.ref_pos - previous_anchor.ref_pos;
+                if (current.tag & 1u) dr = -dr;
+                if (dq > 0 && dq <= config.past_chain_length
+                    && dq <= config.max_linear_distance && dr > 0 && dr <= config.max_linear_distance) {
+                    int gap = abs(dr - dq);
+                    if (gap <= config.max_gap) {
+                        score = max(0, config.anchor_score - gap + previous_score);
+                    }
+                }
+            }
+            int best = warp_max(score);
+            unsigned winners = __ballot_sync(full_warp, score == best && best > 0);
+            if (lane == slot) {
+                uint32_t predecessor = i;
+                if (winners != 0) {
+                    // The nearest predecessor wins ties. Ring slots just below the
+                    // current slot precede the wrapped range in predecessor order.
+                    unsigned lower = winners & ((1u << slot) - 1u);
+                    unsigned winner = warp_size - 1 - __clz(lower != 0 ? lower : winners);
+                    unsigned back = ((slot - winner - 1) & (warp_size - 1)) + 1;
+                    predecessor = i - back;
+                }
+                result = {predecessor, best};
+                previous_anchor = next;
+                previous_score = best;
+            }
+        }
+        if (lane < tile_size) {
+            store_chain_step(steps[tile + lane], result, tile + lane);
+        }
+    }
+}
+
 static __global__ void chain(const ChainAnchor *anchors, const uint32_t *offsets,
                              size_t chunk_count, ChainConfig config, ChainStep *steps) {
-    unsigned lane = threadIdx.x % warp_size;
     size_t chunk = (static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x) / warp_size;
     size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x / warp_size;
     for (; chunk < chunk_count; chunk += stride) {
         size_t start = offsets[chunk];
-        size_t count = offsets[chunk + 1] - start;
-
-        // Each lane holds the previous anchor and score for its slot in a 32-anchor ring.
-        ChainAnchor previous_anchor{};
-        int previous_score = 0;
-        for (size_t tile = 0; tile < count; tile += warp_size) {
-            unsigned tile_size = count - tile < warp_size ? count - tile : warp_size;
-            ChainAnchor next{};
-            ChainStep result{};
-            if (lane < tile_size) {
-                next = anchors[start + tile + lane];
-            }
-            for (unsigned slot = 0; slot < tile_size; ++slot) {
-                uint32_t i = tile + slot;
-                ChainAnchor current{
-                    __shfl_sync(full_warp, next.query_pos, slot),
-                    __shfl_sync(full_warp, next.ref_pos, slot),
-                    __shfl_sync(full_warp, next.ref_contig, slot),
-                    __shfl_sync(full_warp, next.tag, slot),
-                };
-                unsigned distance = ((slot - lane - 1) & (warp_size - 1)) + 1;
-                int score = 0;
-                if (distance <= config.band && distance <= i
-                    && previous_anchor.ref_contig == current.ref_contig
-                    && previous_anchor.tag == current.tag) {
-                    // The host only sends eligible integer chunks, so the coordinates,
-                    // valid gaps, and selectable scores fit the CPU's signed arithmetic.
-                    int dq = current.query_pos - previous_anchor.query_pos;
-                    int dr = current.ref_pos - previous_anchor.ref_pos;
-                    if (current.tag & 1u) dr = -dr;
-                    if (dq > 0 && dq <= config.past_chain_length
-                        && dq <= config.max_linear_distance && dr > 0 && dr <= config.max_linear_distance) {
-                        int gap = abs(dr - dq);
-                        if (gap <= config.max_gap) {
-                            score = max(0, config.anchor_score - gap + previous_score);
-                        }
-                    }
-                }
-                int best = warp_max(score);
-                unsigned winners = __ballot_sync(full_warp, score == best && best > 0);
-                if (lane == slot) {
-                    uint32_t predecessor = i;
-                    if (winners != 0) {
-                        // The nearest predecessor wins ties. Ring slots just below the
-                        // current slot precede the wrapped range in predecessor order.
-                        unsigned lower = winners & ((1u << slot) - 1u);
-                        unsigned winner = warp_size - 1 - __clz(lower != 0 ? lower : winners);
-                        unsigned back = ((slot - winner - 1) & (warp_size - 1)) + 1;
-                        predecessor = i - back;
-                    }
-                    result = {predecessor, best};
-                    previous_anchor = next;
-                    previous_score = best;
-                }
-            }
-            if (lane < tile_size) {
-                steps[start + tile + lane] = result;
-            }
-        }
+        chain_chunk(anchors + start, offsets[chunk + 1] - start, config, steps + start);
     }
 }
+
+#include "cuda_fused.cuh"
 
 extern "C" int skani_cuda_probe() {
     cudaFuncAttributes attributes;
@@ -258,7 +273,11 @@ extern "C" int skani_cuda_probe() {
     if (status != cudaSuccess) return status;
     status = cudaFuncGetAttributes(&attributes, chain);
     if (status != cudaSuccess) return status;
-    return cudaFuncGetAttributes(&attributes, lookup_tile);
+    status = cudaFuncGetAttributes(&attributes, lookup_tile);
+    if (status != cudaSuccess) return status;
+    status = cudaFuncGetAttributes(&attributes, fused_chain<FusedOutput>);
+    if (status != cudaSuccess) return status;
+    return cudaFuncGetAttributes(&attributes, fused_chain<CompactFusedOutput>);
 }
 
 extern "C" const char *skani_cuda_error_string(int status) {
